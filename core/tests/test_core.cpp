@@ -894,6 +894,61 @@ TEST_CASE("kits found from the players: two shirts plus a referee") {
   REQUIRE_FALSE(alike.solve(30.f, 0.2f, 160, a, b));
 }
 
+TEST_CASE("shirt colour: sun and shade read as one kit, shaded grass is not shirt") {
+  // 100x100: lit grass on the left half, the same grass at half the light on the right.
+  const int W = 100, H = 100;
+  std::vector<std::uint8_t> px(static_cast<std::size_t>(W * H * 4));
+  auto put = [&](int x, int y, int r, int g, int b) {
+    std::uint8_t* p = &px[static_cast<std::size_t>((y * W + x) * 4)];
+    p[0] = static_cast<std::uint8_t>(b), p[1] = static_cast<std::uint8_t>(g), p[2] = static_cast<std::uint8_t>(r), p[3] = 255;
+  };
+  for (int y = 0; y < H; ++y)
+    for (int x = 0; x < W; ++x) x < 50 ? put(x, y, 60, 140, 50) : put(x, y, 30, 70, 25);
+  // The same red kit on a player in each half; the shaded torso has grass showing beside it.
+  for (int y = 10; y < 28; ++y)
+    for (int x = 14; x < 26; ++x) put(x, y, 200, 30, 30);
+  for (int y = 10; y < 28; ++y)
+    for (int x = 64; x < 76; ++x) put(x, y, 100, 15, 15);
+  ShirtSample lit, shade;
+  REQUIRE(torso_sample(px.data(), W * 4, W, H, 10.f, 10.f, 20.f, 40.f, lit, 8, 40, 8));
+  REQUIRE(torso_sample(px.data(), W * 4, W, H, 60.f, 10.f, 20.f, 40.f, shade, 8, 40, 8));
+  // Dark grass in the box is skipped: only the kit is in the mean.
+  REQUIRE(std::fabs(shade.r - 100.f) < 1.f);
+  REQUIRE(std::fabs(shade.g - 15.f) < 1.f);
+  REQUIRE(lit.grass_luma > 1.8f * shade.grass_luma);
+  // Unscaled the two are far apart; scaled by their grass, one colour.
+  REQUIRE(lab_dist(shirt_lab(lit), shirt_lab(shade)) > 20.f);
+  const float ref = lit.grass_luma;
+  REQUIRE(lab_dist(shirt_lab(lit, light_gain(ref, lit.grass_luma)),
+                   shirt_lab(shade, light_gain(ref, shade.grass_luma))) < 3.f);
+  // No grass read: no change. Gains are held in range.
+  REQUIRE(light_gain(ref, -1.f) == 1.f);
+  REQUIRE(light_gain(100.f, 10.f) == 2.5f);
+  // Grass test: lit and shaded grass yes; black, white and yellow no.
+  REQUIRE(grass_like(60, 140, 50, 8, 40));
+  REQUIRE(grass_like(15, 35, 12, 8, 40));
+  REQUIRE_FALSE(grass_like(10, 14, 9, 8, 40));
+  REQUIRE_FALSE(grass_like(230, 235, 230, 8, 40));
+  REQUIRE_FALSE(grass_like(230, 220, 40, 8, 40));
+}
+
+TEST_CASE("kits found from the players: a grass-coloured cluster gives way") {
+  // Red and white kits; grass-tinted samples a little more numerous than the white kit.
+  const Lab red{45.f, 60.f, 40.f}, white{90.f, 0.f, 2.f}, grassy{45.f, -30.f, 30.f};
+  KitClusterer k;
+  for (int i = 0; i < 300; ++i) {
+    const int m = i % 20;
+    k.add(m < 9 ? red : m < 14 ? white : grassy);  // 45%, 25%, 30%
+  }
+  Lab a, b;
+  REQUIRE(k.solve(30.f, 0.2f, 160, a, b));  // without the bias, grass is a "kit"
+  REQUIRE((lab_dist(a, grassy) < 5.f || lab_dist(b, grassy) < 5.f));
+  k.added = 0;
+  REQUIRE(k.solve(30.f, 0.2f, 160, a, b, true));
+  REQUIRE((lab_dist(a, red) < 5.f || lab_dist(b, red) < 5.f));
+  REQUIRE((lab_dist(a, white) < 5.f || lab_dist(b, white) < 5.f));
+}
+
 TEST_CASE("team stats swap with the teams") {
   TeamStats s;
   s.passes[0] = 7;
@@ -1780,7 +1835,7 @@ TEST_CASE("events: a back-pass toward the team's own goal is never a shot") {
 }
 
 TEST_CASE("config: no implicit padding after the M18 fields") {
-  REQUIRE(offsetof(Config, pad) + sizeof(Config::pad) == sizeof(Config));
+  REQUIRE(offsetof(Config, kit_avoid_green) + sizeof(Config::kit_avoid_green) == sizeof(Config));
   const Config d{};
   REQUIRE((d.layers & kLayerHeat) != 0);
   REQUIRE(d.replay_log_n == 8);

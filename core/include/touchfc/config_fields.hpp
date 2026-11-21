@@ -77,6 +77,8 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(team_auto, Teams, "find kits automatically", 0, 1, "Find the two kit colours from the players without clicking."),
     TOUCHFC_CFG(kit_auto_sep, Teams, "auto kit separation", 10.f, 80.f, "Automatic kits: the two colour clusters must be at least this far apart."),
     TOUCHFC_CFG(kit_auto_share, Teams, "auto kit min share", 0.05f, 0.45f, "Automatic kits: each kit must cover at least this share of the shirt samples."),
+    TOUCHFC_CFG(team_light_norm, Teams, "even out sun and shade", 0, 1, "Scale each shirt's brightness by the grass at the player's feet, so a kit in sunlight and in shadow reads as one colour. Turn off for evenly lit (night or indoor) matches if kits get mixed."),
+    TOUCHFC_CFG(kit_avoid_green, Teams, "automatic kits: avoid green", 0, 1, "A grass-green colour cluster counts as half its size when picking the two kits, so grass in the shirt samples is not taken as a team. A real green kit still wins over referees and keepers."),
     TOUCHFC_CFG(dir_auto, Teams, "attack direction from positions", 0, 1, "Work out which way each team attacks from where its players stand."),
     TOUCHFC_CFG(team_min_px, Teams, "min torso samples", 2, 200, "Shirt pixels (not grass) needed before a player's kit colour is read."),
 

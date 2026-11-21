@@ -434,24 +434,40 @@ void Pipeline::assign_teams(FrameSlot& slot, const Config& cfg) {
   for (std::uint32_t i = 0; i < slot.det_count; ++i) slot.det_team[i] = 0;
   Lab det_lab[kMaxDetections];
   bool det_lab_ok[kMaxDetections]{};
+  // Shirt colours first, then the light: each player's grass against the
+  // frame's median grass, so sun and shade do not split a kit in two.
+  ShirtSample raw[kMaxDetections];
+  float grass[kMaxDetections];
+  int ng = 0;
   for (std::uint32_t i = 0; i < slot.det_count; ++i) {
     const Detection& d = slot.dets[i];
     if (d.class_id == 3) continue;
-    Lab sample;
-    if (!torso_lab(slot.bgra.get(), slot.stride, slot.meta.width, slot.meta.height, d.x, d.y, d.w, d.h,
-                   sample, cfg.green_margin, cfg.green_min, cfg.team_min_px))
+    if (!torso_sample(slot.bgra.get(), slot.stride, slot.meta.width, slot.meta.height, d.x, d.y, d.w, d.h,
+                      raw[i], cfg.green_margin, cfg.green_min, cfg.team_min_px))
       continue;
-    det_lab[i] = sample;
     det_lab_ok[i] = true;
+    if (raw[i].grass_luma > 0.f) grass[ng++] = raw[i].grass_luma;
+  }
+  float frame_grass = -1.f;
+  if (cfg.team_light_norm && ng >= 3) {
+    std::nth_element(grass, grass + ng / 2, grass + ng);
+    frame_grass = grass[ng / 2];
+  }
+  for (std::uint32_t i = 0; i < slot.det_count; ++i) {
+    if (!det_lab_ok[i]) continue;
+    const Detection& d = slot.dets[i];
+    const Lab sample = shirt_lab(raw[i], light_gain(frame_grass, raw[i].grass_luma));
+    det_lab[i] = sample;
     if (d.track_id == 0) continue;
     for (auto& t : tracker_.tracks) {
       if (t.id != d.track_id) continue;
-      if (t.hits <= 1) t.lab = sample;
+      if (t.lab_n == 0) t.lab = sample;
       else {
         t.lab.L = 0.8f * t.lab.L + 0.2f * sample.L;
         t.lab.a = 0.8f * t.lab.a + 0.2f * sample.a;
         t.lab.b = 0.8f * t.lab.b + 0.2f * sample.b;
       }
+      if (t.lab_n < 60000) ++t.lab_n;
       break;
     }
   }
@@ -659,7 +675,7 @@ void Pipeline::auto_kits(const FrameSlot& slot, const Config& cfg) {
       const Detection& d = slot.dets[i];
       if (d.track_id == 0 || d.class_id != 0 || (slot.pitch_valid && !slot.pitch_ok[i])) continue;
       for (const auto& t : tracker_.tracks)
-        if (t.id == d.track_id && t.hits >= 5) {
+        if (t.id == d.track_id && t.lab_n >= 3) {  // three shirt reads, missed frames or not
           kits_.add(t.lab);
           kit_sample_ns_ = slot.meta.t_capture;
           break;
@@ -668,7 +684,7 @@ void Pipeline::auto_kits(const FrameSlot& slot, const Config& cfg) {
   if (kits_.added < 48) return;
   Lab a, b;
   ++kit_frames_[2];
-  if (!kits_.solve(cfg.kit_auto_sep, cfg.kit_auto_share, 96, a, b)) return;
+  if (!kits_.solve(cfg.kit_auto_sep, cfg.kit_auto_share, 96, a, b, cfg.kit_avoid_green != 0)) return;
   if (seed_ok_[0] && seed_ok_[1]) {
     if (kits_crossed(a, b, seed_[0], seed_[1])) std::swap(a, b);
   } else {

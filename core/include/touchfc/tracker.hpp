@@ -22,6 +22,7 @@ struct Track {
   bool confirmed = false;
   bool team_lock = false;
   std::uint8_t team = 0;
+  std::uint16_t lab_n = 0;  // torso samples in lab (kept through missed frames, unlike hits)
   Lab lab{};
   Detection to_detection() const noexcept {
     Detection d;
