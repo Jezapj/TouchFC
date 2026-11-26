@@ -1,10 +1,12 @@
 #pragma once
 
 #include "touchfc/match_info.hpp"
+#include "touchfc/provider_check.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -175,6 +177,21 @@ inline bool parse_summary(const std::string& text, MatchInfo& m) {
   return true;
 }
 
+// The kind of a scoring play: the own-goal and penalty flags, then the play
+// type's text ("Penalty - Scored", "Goal - Header", "Goal - Free-kick").
+inline std::uint8_t goal_kind(const detail::json& d) {
+  if (d.value("ownGoal", false)) return kGoalOwn;
+  if (d.value("penaltyKick", false)) return kGoalPenalty;
+  const auto& ty = d.value("type", detail::json::object());
+  std::string t = ty.is_object() ? ty.value("text", "") : "";
+  for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (t.find("own goal") != std::string::npos) return kGoalOwn;
+  if (t.find("penalty") != std::string::npos) return kGoalPenalty;
+  if (t.find("header") != std::string::npos) return kGoalHeader;
+  if (t.find("free") != std::string::npos) return kGoalFreeKick;
+  return kGoalOpen;
+}
+
 // Scoring plays of a summary (header.competitions[0].details), in match
 // order. side follows m's provider ids; an own goal is listed under the team
 // the provider credits, so callers match by order, not by side.
@@ -192,6 +209,8 @@ inline std::vector<GoalInfo> parse_goals(const std::string& text, const MatchInf
     const double secs = clock.is_object() ? clock.value("value", 0.0) : 0.0;
     g.minute = static_cast<std::uint8_t>(std::min(250.0, secs / 60.0 + 1.0));
     g.own_goal = d.value("ownGoal", false) ? 1 : 0;
+    g.sec = static_cast<std::uint16_t>(std::clamp(secs, 0.0, 65535.0));
+    g.kind = goal_kind(d);
     g.source = 2;
     const std::uint32_t id = detail::to_u32(d.value("team", detail::json::object()), "id");
     g.side = id && id == m.team[1].provider_id ? 1 : 0;
@@ -203,6 +222,35 @@ inline std::vector<GoalInfo> parse_goals(const std::string& text, const MatchInf
   std::stable_sort(plays.begin(), plays.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   for (const auto& p : plays) out.push_back(p.second);
   return out;
+}
+
+// The provider's score from a summary (header.competitions[0]): its state,
+// the score and the scoring plays. Sides follow m's provider ids.
+inline bool parse_provider(const std::string& text, const MatchInfo& m, ProviderScore& out) {
+  const auto j = detail::parse(text);
+  if (j.is_discarded()) return false;
+  const auto& comps = j.value("header", detail::json::object()).value("competitions", detail::json::array());
+  if (!comps.is_array() || comps.empty() || !comps[0].is_object()) return false;
+  ProviderScore p;
+  const auto& st = comps[0].value("status", detail::json::object()).value("type", detail::json::object());
+  const std::string state = st.is_object() ? st.value("state", "") : "";
+  p.state = state == "pre" ? 1 : state == "in" ? 2 : state == "post" ? 3 : 0;
+  for (const auto& c : comps[0].value("competitors", detail::json::array())) {
+    if (!c.is_object()) continue;
+    const std::uint32_t id = detail::to_u32(c.value("team", detail::json::object()), "id");
+    const int side = id && id == m.team[1].provider_id ? 1
+                     : id && id == m.team[0].provider_id ? 0
+                     : c.value("homeAway", "") == "away" ? 1 : 0;
+    const auto& sc = c.value("score", detail::json());
+    if (sc.is_string() && !sc.get<std::string>().empty()) p.score[side] = std::atoi(sc.get<std::string>().c_str());
+    else if (sc.is_number_integer()) p.score[side] = sc.get<int>();
+  }
+  for (const GoalInfo& g : parse_goals(text, m)) {
+    if (p.n >= ProviderScore::kPlays) break;
+    p.play[p.n++] = g;
+  }
+  out = p;
+  return true;
 }
 
 // Season stats and availability from a team roster. Fills the squad when the

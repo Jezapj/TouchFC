@@ -11,6 +11,9 @@
 #include "touchfc/espn.hpp"
 #include "touchfc/events.hpp"
 #include "touchfc/frame_check.hpp"
+#include "touchfc/ctc.hpp"
+#include "touchfc/glyph_bank.hpp"
+#include "touchfc/provider_check.hpp"
 #include "touchfc/gmc.hpp"
 #include "touchfc/hdr_sink.hpp"
 #include "touchfc/homography.hpp"
@@ -19,6 +22,7 @@
 #include "touchfc/kalman.hpp"
 #include "touchfc/line_fit.hpp"
 #include "touchfc/mailbox.hpp"
+#include "touchfc/match_clock.hpp"
 #include "touchfc/match_flow.hpp"
 #include "touchfc/nms.hpp"
 #include "touchfc/pitch.hpp"
@@ -43,6 +47,7 @@
 #include "touchfc/yolo.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 
 #include <chrono>
 #include <cmath>
@@ -1835,7 +1840,7 @@ TEST_CASE("events: a back-pass toward the team's own goal is never a shot") {
 }
 
 TEST_CASE("config: no implicit padding after the M18 fields") {
-  REQUIRE(offsetof(Config, kit_avoid_green) + sizeof(Config::kit_avoid_green) == sizeof(Config));
+  REQUIRE(offsetof(Config, pad) + sizeof(Config::pad) == sizeof(Config));
   const Config d{};
   REQUIRE((d.layers & kLayerHeat) != 0);
   REQUIRE(d.replay_log_n == 8);
@@ -2217,6 +2222,131 @@ TEST_CASE("score vote: a changed score needs agreeing reads") {
   REQUIRE(x.add(-1, -1, 26, 1, 4));
 }
 
+TEST_CASE("match clock: kept locally, misreads dropped by timing") {
+  constexpr std::int64_t S = 1000000000LL;
+  auto mmss = [](int m, int s) { return (m * 60 + s) * 1000; };
+  MatchClock c;
+  REQUIRE(c.at(0) == -1);
+  // One read is only a candidate; a second that moved on with time locks it.
+  c.read(mmss(66, 8), 100 * S);
+  REQUIRE_FALSE(c.locked());
+  REQUIRE(c.pending(100 * S));
+  c.read(mmss(66, 13), 105 * S);
+  REQUIRE(c.locked());
+  REQUIRE(c.running());
+  // It runs between reads.
+  REQUIRE(c.at(125 * S) / 1000 == mmss(66, 33) / 1000);
+  // One-off misreads ("86:08", "6:28") never show.
+  c.read(mmss(86, 28), 125 * S);
+  REQUIRE(c.at(126 * S) / 1000 == mmss(66, 34) / 1000);
+  c.read(mmss(6, 33), 130 * S);
+  REQUIRE(c.at(130 * S) / 1000 == mmss(66, 38) / 1000);
+  // Agreeing reads keep it in line (drift corrected to the shown second).
+  c.read(mmss(66, 44), 135 * S);  // the model says 66:43
+  REQUIRE(c.at(135 * S) / 1000 == mmss(66, 44) / 1000);
+  // Two seconds off is a candidate, not a correction, until a later read fits it.
+  c.read(mmss(66, 50), 140 * S);  // model 66:49
+  REQUIRE(c.at(140 * S) / 1000 == mmss(66, 50) / 1000);
+  c.read(mmss(66, 57), 145 * S);  // model 66:55: off by 2
+  REQUIRE(c.at(145 * S) / 1000 == mmss(66, 55) / 1000);
+  c.read(mmss(67, 2), 150 * S);  // fits the candidate run on: taken
+  REQUIRE(c.at(150 * S) / 1000 == mmss(67, 2) / 1000);
+
+  // Half time: the bug stops at 45:00. Equal reads 3 s apart stop the model.
+  MatchClock h;
+  h.read(mmss(44, 50), 0);
+  h.read(mmss(44, 55), 5 * S);
+  REQUIRE(h.running());
+  h.read(mmss(45, 0), 10 * S);
+  h.read(mmss(45, 0), 15 * S);
+  h.read(mmss(45, 0), 20 * S);
+  REQUIRE(h.locked());
+  REQUIRE_FALSE(h.running());
+  REQUIRE(h.at(60 * S) == mmss(45, 0));
+  // ... and runs again when the second half starts.
+  h.read(mmss(45, 1), 300 * S);
+  REQUIRE(h.running());
+  REQUIRE(h.at(310 * S) / 1000 == mmss(45, 11) / 1000);
+
+  // Two quick equal reads lock at once; a seek back in a replay starts over.
+  MatchClock q;
+  q.read(mmss(12, 0), 50 * S);
+  q.read(mmss(12, 0), 50 * S + S / 2);
+  REQUIRE(q.locked());
+  q.read(mmss(3, 0), 10 * S);
+  REQUIRE_FALSE(q.locked());
+}
+
+TEST_CASE("score watch: the score digits' pixels, apart from the OCR") {
+  const int W = 64, H = 32;
+  std::vector<std::uint8_t> px(static_cast<std::size_t>(W * H * 4), 40);
+  auto digit = [&](int x0, std::uint8_t v) {  // a bright bar where a digit sits
+    for (int y = 10; y < 22; ++y)
+      for (int x = x0; x < x0 + 6; ++x)
+        for (int c = 0; c < 3; ++c) px[static_cast<std::size_t>((y * W + x) * 4 + c)] = v;
+  };
+  digit(10, 220);
+  digit(40, 220);
+  const std::int16_t box[2][4] = {{8, 8, 10, 16}, {38, 8, 10, 16}};
+  constexpr std::int64_t MS = 1000000LL;
+  ScoreWatch w;
+  REQUIRE(w.state(0) == 0);
+  w.set(box);
+  REQUIRE_FALSE(w.frame(px.data(), W, H, W * 4, 0, 12.f, 500 * MS));  // takes the reference
+  REQUIRE(w.state(0) == 1);
+  REQUIRE(w.state(1) == 1);
+  // The away digit changes: changed after the hold, and a read is asked for once.
+  digit(40, 40);
+  for (int y = 10; y < 14; ++y)
+    for (int x = 40; x < 46; ++x)
+      for (int c = 0; c < 3; ++c) px[static_cast<std::size_t>((y * W + x) * 4 + c)] = 220;
+  REQUIRE_FALSE(w.frame(px.data(), W, H, W * 4, 100 * MS, 12.f, 500 * MS));
+  REQUIRE(w.state(1) == 1);
+  REQUIRE(w.frame(px.data(), W, H, W * 4, 700 * MS, 12.f, 500 * MS));
+  REQUIRE(w.state(1) == 2);
+  REQUIRE(w.state(0) == 1);
+  REQUIRE_FALSE(w.frame(px.data(), W, H, W * 4, 800 * MS, 12.f, 500 * MS));
+  // Still changed with no new reference: asked again 3 s on.
+  REQUIRE(w.frame(px.data(), W, H, W * 4, 3800 * MS, 12.f, 500 * MS));
+  // A new reference (the score confirmed): unchanged again.
+  w.set(box);
+  w.frame(px.data(), W, H, W * 4, 3900 * MS, 12.f, 500 * MS);
+  REQUIRE(w.state(1) == 1);
+  // A flash shorter than the hold is not a change.
+  digit(10, 40);
+  REQUIRE_FALSE(w.frame(px.data(), W, H, W * 4, 4000 * MS, 12.f, 500 * MS));
+  digit(10, 220);
+  REQUIRE_FALSE(w.frame(px.data(), W, H, W * 4, 4200 * MS, 12.f, 500 * MS));
+  REQUIRE(w.state(0) == 1);
+
+  // The vote: a goal read whose pixels did not change takes the slow path.
+  ScoreVote v;
+  REQUIRE_FALSE(v.add(1, 0, 2, 0, 6, false));
+  REQUIRE_FALSE(v.pending());
+  REQUIRE_FALSE(v.add(1, 0, 2, 0, 6, false));
+  ScoreVote v2;
+  REQUIRE_FALSE(v2.add(1, 0, 2, 0, 6, true));
+  REQUIRE(v2.add(1, 0, 2, 0, 6, true));
+}
+
+TEST_CASE("scorebug words: where each score was read") {
+  ScorebugRead r;
+  std::vector<BugWord> w;
+  bug_row(w, 0, 0, {"ARS", "2", "-", "1", "CHE"});
+  REQUIRE(parse_scorebug_words(w.data(), static_cast<int>(w.size()), r, "ARS", "CHE"));
+  // "2" is the second word: x 40, 10 wide; "1" the fourth: x 80.
+  REQUIRE(std::fabs(r.box[0][0] - 40.f) < 0.01f);
+  REQUIRE(std::fabs(r.box[0][2] - 10.f) < 0.01f);
+  REQUIRE(std::fabs(r.box[0][3] - 20.f) < 0.01f);
+  REQUIRE(std::fabs(r.box[1][0] - 80.f) < 0.01f);
+  // Hints the other way round: boxes follow the hint order.
+  REQUIRE(parse_scorebug_words(w.data(), static_cast<int>(w.size()), r, "CHE", "ARS"));
+  REQUIRE(std::fabs(r.box[0][0] - 80.f) < 0.01f);
+  // The flat text gives no boxes.
+  REQUIRE(parse_scorebug("ARS 2 - 1 CHE", r, "ARS", "CHE"));
+  REQUIRE(r.box[0][2] == 0.f);
+}
+
 TEST_CASE("scorebug: a logo between the scores read as a digit") {
   ScorebugRead r;
   // Flat text: "261k" is 2, the lion as 6, 1, and the panel pattern as k.
@@ -2428,3 +2558,238 @@ TEST_CASE("events: a ball that jumps is not a struck ball") {
   REQUIRE(s.d.team_stats().shots[0] == 0);
 }
 
+
+namespace {
+// A 5 x 7 digit, scaled by 4, light on a dark panel, at (x, y) of a BGRA image.
+void draw_digit(std::vector<std::uint8_t>& img, int w, int d, int x, int y, int noise = 0) {
+  static const char* kFont[10][7] = {
+      {"01110", "10001", "10011", "10101", "11001", "10001", "01110"},
+      {"00100", "01100", "00100", "00100", "00100", "00100", "01110"},
+      {"01110", "10001", "00001", "00010", "00100", "01000", "11111"},
+      {"11111", "00010", "00100", "00010", "00001", "10001", "01110"},
+      {"00010", "00110", "01010", "10010", "11111", "00010", "00010"},
+      {"11111", "10000", "11110", "00001", "00001", "10001", "01110"},
+      {"00110", "01000", "10000", "11110", "10001", "10001", "01110"},
+      {"11111", "00001", "00010", "00100", "01000", "01000", "01000"},
+      {"01110", "10001", "10001", "01110", "10001", "10001", "01110"},
+      {"01110", "10001", "10001", "01111", "00001", "00010", "01100"}};
+  unsigned seed = 12345u + static_cast<unsigned>(noise);
+  for (int r = 0; r < 28; ++r)
+    for (int c = 0; c < 20; ++c) {
+      const bool on = kFont[d][r / 4][c / 4] == '1';
+      seed = seed * 1103515245u + 12345u;
+      const int n = noise ? static_cast<int>((seed >> 16) % (2 * noise + 1)) - noise : 0;
+      std::uint8_t* p = &img[static_cast<std::size_t>((y + r) * w + x + c) * 4];
+      const int v = (on ? 235 : 40) + n;
+      p[0] = static_cast<std::uint8_t>(std::clamp(v + (on ? 0 : 40), 0, 255));
+      p[1] = p[2] = static_cast<std::uint8_t>(std::clamp(v, 0, 255));
+      p[3] = 255;
+    }
+}
+}  // namespace
+
+TEST_CASE("glyph bank reads learned score glyphs and flags new ones") {
+  constexpr int W = 80, H = 60;
+  std::vector<std::uint8_t> img(W * H * 4, 0);
+  const float box[4] = {30.f, 16.f, 20.f, 28.f};
+  float p[GlyphBank::kN];
+  GlyphBank b;
+  REQUIRE(b.empty());
+  // Learn 1 and 2 from a few noisy confirmed reads.
+  for (int d : {1, 2})
+    for (int k = 0; k < 4; ++k) {
+      std::fill(img.begin(), img.end(), std::uint8_t{30});
+      draw_digit(img, W, d, 30, 16, 6 + k);
+      REQUIRE(GlyphBank::patch(img.data(), W, H, W * 4, box, p));
+      b.learn(d, p);
+    }
+  REQUIRE(b.count(1) == 4);
+  REQUIRE(b.count(2) == 4);
+  // A clean 2 reads as 2, whatever the OCR said.
+  std::fill(img.begin(), img.end(), std::uint8_t{30});
+  draw_digit(img, W, 2, 30, 16, 3);
+  REQUIRE(GlyphBank::patch(img.data(), W, H, W * 4, box, p));
+  GlyphView g = glyph_view(b, p, 2, 0.85f);
+  REQUIRE(g.value == 2);
+  REQUIRE_FALSE(g.novel);
+  // A 4 matches nothing stored: novel while the score on show (2) is stored.
+  std::fill(img.begin(), img.end(), std::uint8_t{30});
+  draw_digit(img, W, 4, 30, 16, 3);
+  REQUIRE(GlyphBank::patch(img.data(), W, H, W * 4, box, p));
+  g = glyph_view(b, p, 2, 0.85f);
+  REQUIRE(g.value == -1);
+  REQUIRE(g.novel);
+  // Flat or off the image: no patch.
+  std::fill(img.begin(), img.end(), std::uint8_t{30});
+  REQUIRE_FALSE(GlyphBank::patch(img.data(), W, H, W * 4, box, p));
+  const float off[4] = {70.f, 16.f, 20.f, 28.f};
+  REQUIRE_FALSE(GlyphBank::patch(img.data(), W, H, W * 4, off, p));
+  // A patch unlike the stored 2 is skipped four times, then replaces it.
+  draw_digit(img, W, 2, 30, 16);
+  for (std::size_t i = 0; i < img.size(); ++i) img[i] = static_cast<std::uint8_t>(255 - img[i]);  // a new style
+  REQUIRE(GlyphBank::patch(img.data(), W, H, W * 4, box, p));
+  for (int k = 0; k < 4; ++k) b.learn(2, p);
+  REQUIRE(b.count(2) == 4);
+  b.learn(2, p);
+  REQUIRE(b.count(2) == 1);
+  b.clear();
+  REQUIRE(b.empty());
+}
+
+TEST_CASE("provider view of a score read") {
+  ProviderScore p;
+  REQUIRE(provider_view(p, 0, 1, 600000) == 0);  // nothing known
+  p.state = 2;
+  p.score[0] = 1;
+  p.score[1] = 0;
+  REQUIRE(provider_view(p, 0, 1, -1) == 1);  // live: the provider's score
+  REQUIRE(provider_view(p, 0, 2, -1) == 0);  // ahead of it: the provider lags
+  REQUIRE(provider_prior(p, 0, 0, 1, 0, -1) == 1);
+  REQUIRE(provider_prior(p, 0, 0, 1, 1, -1) == 0);  // away has no view
+  REQUIRE(provider_view(p, 0, 0, -1) == -1);  // below it: a lost goal
+  // Final 2-1: home at 10' and 60', away own goal at 30'.
+  p = {};
+  p.state = 3;
+  p.score[0] = 2;
+  p.score[1] = 1;
+  p.n = 3;
+  const std::uint8_t mins[3] = {10, 30, 60}, sides[3] = {0, 1, 0}, og[3] = {0, 1, 0};
+  for (int k = 0; k < 3; ++k) {
+    p.play[k].minute = mins[k];
+    p.play[k].sec = static_cast<std::uint16_t>((mins[k] - 1) * 60);
+    p.play[k].side = sides[k];
+    p.play[k].own_goal = og[k];
+  }
+  REQUIRE(provider_view(p, 0, 3, -1) == -1);           // more than the final score
+  REQUIRE(provider_view(p, 0, 1, -1) == 0);            // no clock: no view
+  REQUIRE(provider_view(p, 0, 1, 20 * 60000) == 1);    // 21': the 10' goal is in
+  REQUIRE(provider_view(p, 0, 2, 20 * 60000) == -1);   // the second is not yet
+  REQUIRE(provider_view(p, 0, 0, 20 * 60000) == -1);   // and the first is
+  REQUIRE(provider_view(p, 0, 1, 9 * 60000) == 1);     // 10': within two minutes either way
+  REQUIRE(provider_view(p, 0, 0, 9 * 60000) == 1);
+  REQUIRE(provider_view(p, 1, 1, 35 * 60000) == 1);    // the own goal counts for either side
+  REQUIRE(provider_view(p, 1, 0, 35 * 60000) == 1);
+  REQUIRE(provider_prior(p, 0, 0, 1, 0, 20 * 60000) == 1);
+  REQUIRE(provider_prior(p, 1, 0, 2, 0, 20 * 60000) == -1);
+  // Due: goals the clock is 75 s past (the 10' goal is at 9:00).
+  REQUIRE(provider_due(p, 0, 10 * 60000, 75000) == 0);   // 10:00: 60 s past it
+  REQUIRE(provider_due(p, 0, 11 * 60000, 75000) == 1);
+  REQUIRE(provider_due(p, 1, 40 * 60000, 75000) == 1);   // the own goal, as the provider lists it
+  REQUIRE(provider_due(p, 0, 89 * 60000, 75000) == 2);
+  REQUIRE(provider_due(p, 0, -1, 75000) == -1);          // no clock
+  REQUIRE(provider_play(p, 0, 1)->sec == 59 * 60);
+  REQUIRE(provider_play(p, 0, 2) == nullptr);
+  p.state = 2;  // the same in play
+  REQUIRE(provider_due(p, 0, 11 * 60000, 75000) == 1);
+  p.state = 1;
+  REQUIRE(provider_due(p, 0, 11 * 60000, 75000) == -1);
+  p.state = 3;
+  // Plays missing for a goal: no view by minute.
+  p.n = 2;
+  REQUIRE(provider_view(p, 0, 2, 20 * 60000) == 0);
+  REQUIRE(provider_due(p, 0, 89 * 60000, 75000) == -1);
+}
+
+TEST_CASE("score vote follows the provider prior") {
+  ScoreVote v;
+  REQUIRE(v.add(0, 0, 1, 0, 6, true, 1));    // the provider agrees: one read
+  REQUIRE(v.add(1, 0, 2, 0, 6, true, 1));
+  ScoreVote u;
+  REQUIRE(u.add(-1, -1, 2, 1, 6, true, 1));  // unknown score, provider agrees
+  ScoreVote x;
+  for (int k = 0; k < 11; ++k) REQUIRE_FALSE(x.add(0, 0, 1, 0, 6, true, -1));
+  REQUIRE(x.add(0, 0, 1, 0, 6, true, -1));   // ruled out: twice the jump reads
+  ScoreVote y;
+  REQUIRE_FALSE(y.add(0, 0, 1, 0, 6, false, 1));  // pixels unchanged: no fast path
+}
+
+TEST_CASE("provider score from a summary") {
+  MatchInfo m{};
+  m.team[0].provider_id = 359;
+  m.team[1].provider_id = 367;
+  const std::string sum = R"({"header":{"competitions":[{"status":{"type":{"state":"post"}},
+      "competitors":[{"homeAway":"away","score":"1","team":{"id":"367"}},
+                     {"homeAway":"home","score":"2","team":{"id":"359"}}],
+      "details":[{"clock":{"value":3700.0},"scoringPlay":true,"team":{"id":"359"}},
+                 {"clock":{"value":600.0},"scoringPlay":true,"team":{"id":"367"}},
+                 {"clock":{"value":5000.0},"scoringPlay":true,"team":{"id":"359"}}]}]}})";
+  ProviderScore p;
+  REQUIRE(espn::parse_provider(sum, m, p));
+  REQUIRE(p.state == 3);
+  REQUIRE(p.score[0] == 2);
+  REQUIRE(p.score[1] == 1);
+  REQUIRE(p.n == 3);
+  REQUIRE(p.play[0].side == 1);
+  REQUIRE(p.play[0].minute == 11);
+  REQUIRE(p.play[0].sec == 600);
+  REQUIRE(p.play[2].minute == 84);
+  REQUIRE(p.play[0].kind == kGoalOpen);
+  REQUIRE_FALSE(espn::parse_provider("{bad", m, p));
+  REQUIRE(p.state == 3);  // unchanged on failure
+  REQUIRE(espn::parse_provider(R"({"header":{"competitions":[{"status":{"type":{"state":"in"}}}]}})", m, p));
+  REQUIRE(p.state == 2);
+  REQUIRE(p.score[0] == -1);
+}
+
+TEST_CASE("goal kind from the provider's play") {
+  MatchInfo m{};
+  const std::string sum = R"({"header":{"competitions":[{"details":[
+      {"clock":{"value":100.0},"scoringPlay":true,"penaltyKick":true,"type":{"text":"Goal"}},
+      {"clock":{"value":200.0},"scoringPlay":true,"type":{"text":"Penalty - Scored"}},
+      {"clock":{"value":300.0},"scoringPlay":true,"type":{"text":"Goal - Header"}},
+      {"clock":{"value":400.0},"scoringPlay":true,"type":{"text":"Goal - Free-kick"}},
+      {"clock":{"value":500.0},"scoringPlay":true,"ownGoal":true,"type":{"text":"Own Goal"}},
+      {"clock":{"value":600.0},"scoringPlay":true,"type":{"text":"Goal - Volley"}}]}]}})";
+  const auto g = espn::parse_goals(sum, m);
+  REQUIRE(g.size() == 6);
+  REQUIRE(g[0].kind == kGoalPenalty);
+  REQUIRE(g[1].kind == kGoalPenalty);
+  REQUIRE(g[2].kind == kGoalHeader);
+  REQUIRE(g[3].kind == kGoalFreeKick);
+  REQUIRE(g[4].kind == kGoalOwn);
+  REQUIRE(g[5].kind == kGoalOpen);
+  REQUIRE(g[5].sec == 600);
+}
+
+TEST_CASE("goal shot by the provider's kind") {
+  EventParams ep;
+  Event e{};
+  EventDetector d;
+  // A penalty taken 80 s late: from the spot, xG 0.76, at the goal's time.
+  REQUIRE(d.goal_shot(100.f, 1, &e, ep, kGoalPenalty, 80.f) == 1);
+  REQUIRE(std::fabs(d.last_shot_xg() - kPenaltyXg) < 1e-6f);
+  REQUIRE(d.team_stats().shots[0] == 1);
+  REQUIRE(std::fabs(e.sx - 41.5f) < 1e-4f);
+  REQUIRE(e.match_ms_start == 20000);
+  REQUIRE(e.result == EventResult::Goal);
+  // An own goal: no shot.
+  REQUIRE(d.goal_shot(200.f, 2, &e, ep, kGoalOwn, 0.f) == 0);
+  REQUIRE(d.team_stats().shots[1] == 0);
+  // A header, unseen: 8 m out, 0.6 of a shot from there.
+  REQUIRE(d.goal_shot(300.f, 2, &e, ep, kGoalHeader, 0.f) == 1);
+  REQUIRE(std::fabs(e.sx - (-44.5f)) < 1e-4f);
+  REQUIRE(std::fabs(d.last_shot_xg() - kHeaderXgMult * shot_xg(-44.5f, 0.f, -52.5f, 0.f)) < 1e-5f);
+  // A direct free kick.
+  REQUIRE(d.goal_shot(400.f, 1, &e, ep, kGoalFreeKick, 0.f) == 1);
+  REQUIRE(std::fabs(d.last_shot_xg() - kFreeKickXg) < 1e-6f);
+  REQUIRE(std::fabs(d.team_stats().xg[0] - (kPenaltyXg + kFreeKickXg)) < 1e-5f);
+}
+
+TEST_CASE("CTC greedy decode") {
+  const std::vector<std::string> dict = {"0", "1", "2", "A"};
+  // C = 6: blank, 0, 1, 2, A, space. "2", "2", blank, "2", space, "A" -> "22 A".
+  const int C = 6;
+  const int seq[6] = {3, 3, 0, 3, 5, 4};
+  std::vector<float> probs(6 * C, 0.02f);
+  for (int t = 0; t < 6; ++t) probs[static_cast<std::size_t>(t * C + seq[t])] = 0.9f;
+  std::string out;
+  float conf = 0.f;
+  ctc_greedy(probs.data(), 6, C, dict, out, conf);
+  REQUIRE(out == "22 A");
+  REQUIRE(std::fabs(conf - 0.9f) < 1e-5f);
+  std::vector<float> blank(3 * C, 0.f);
+  for (int t = 0; t < 3; ++t) blank[static_cast<std::size_t>(t * C)] = 1.f;
+  ctc_greedy(blank.data(), 3, C, dict, out, conf);
+  REQUIRE(out.empty());
+  REQUIRE(conf == 0.f);
+}

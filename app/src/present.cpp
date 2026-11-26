@@ -8,6 +8,7 @@
 #include "threads_win.hpp"
 #include "win_time.hpp"
 
+#include "touchfc/leagues.hpp"
 #include "touchfc/config_json.hpp"
 #include "touchfc/homography.hpp"
 #include "touchfc/mini_replay.hpp"
@@ -305,6 +306,7 @@ class App {
   bool stop_log_ = false;
   MatchInfo match_{};
   int league_idx_ = 0;
+  char last_league_[24]{};  // match_.league the picker last followed
   char date_buf_[9] = "";
   char team_filter_[2][32]{};
   std::uint32_t pick_id_[2]{};
@@ -2432,18 +2434,6 @@ void App::draw_tuning(Config& cfg) {
 }
 
 namespace {
-// Provider slug and the name shown. Clubs, then national teams.
-constexpr const char* kLeagues[] = {"eng.1", "esp.1", "uefa.champions", "ger.1", "ita.1", "fra.1", "usa.1",
-                                    "fifa.world", "fifa.friendly", "uefa.nations", "uefa.euro", "uefa.euroq",
-                                    "fifa.worldq.uefa", "conmebol.america", "fifa.worldq.conmebol",
-                                    "concacaf.gold", "concacaf.nations.league", "caf.nations", "afc.asian.cup"};
-constexpr const char* kLeagueName[] = {"Premier League", "La Liga", "Champions League", "Bundesliga", "Serie A",
-                                       "Ligue 1", "MLS",
-                                       "World Cup", "International friendly", "UEFA Nations League", "Euros",
-                                       "Euro qualifying", "World Cup qualifying (UEFA)", "Copa America",
-                                       "World Cup qualifying (CONMEBOL)", "Gold Cup", "CONCACAF Nations League",
-                                       "Africa Cup of Nations", "Asian Cup"};
-static_assert(IM_ARRAYSIZE(kLeagues) == IM_ARRAYSIZE(kLeagueName));
 
 bool contains_ci(const std::string& hay, const char* needle) {
   if (!needle[0]) return true;
@@ -2464,8 +2454,15 @@ bool contains_ci(const std::string& hay, const char* needle) {
 void App::draw_match() {
   if (!services_ || !pipe_) return;
   ImGui::TextWrapped("%s", match_.status);
+  // The services may switch league (a scorebug's teams found in another):
+  // the picker follows when the match's league changes.
+  if (std::strncmp(match_.league, last_league_, sizeof(last_league_)) != 0) {
+    std::snprintf(last_league_, sizeof(last_league_), "%s", match_.league);
+    for (int i = 0; i < kLeagueN; ++i)
+      if (std::strcmp(kLeagues[i], match_.league) == 0) league_idx_ = i;
+  }
   ImGui::SetNextItemWidth(240.f);
-  if (ImGui::Combo("league", &league_idx_, kLeagueName, IM_ARRAYSIZE(kLeagueName))) {
+  if (ImGui::Combo("league", &league_idx_, kLeagueName, kLeagueN)) {
     ServiceCmd c;
     c.kind = ServiceCmd::Kind::SetLeague;
     std::snprintf(c.league, sizeof(c.league), "%s", kLeagues[league_idx_]);

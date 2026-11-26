@@ -1,0 +1,9 @@
+team,metric,vision,provider
+ARS,passes,11,30
+ARS,pass_pct,63.6,96.7
+ARS,possession_pct,78.2,88.9
+ARS,shots,0,1
+DOR,passes,11,4
+DOR,pass_pct,72.7,100.0
+DOR,possession_pct,21.8,11.1
+DOR,shots,0,0

@@ -220,7 +220,15 @@ struct Config {
   std::uint8_t bug_jump_reads = 6;   // agreeing reads before a score change other than one goal counts
   std::uint8_t team_light_norm = 1;  // shirt brightness scaled by the grass at the player's feet (sun / shade)
   std::uint8_t kit_avoid_green = 1;  // automatic kits: a grass-green cluster ranks as half its size
-  // No padding left: the fields above end on an 8-byte boundary, so profiles round-trip byte for byte.
+  float bug_px_change = 12.f;        // score digit pixels: mean luma change that counts as changed
+  std::uint16_t bug_px_hold_ms = 500;  // ... held this long
+  std::uint8_t bug_clock_model = 1;  // match clock kept locally, checked by the reads (MatchClock)
+  std::uint8_t bug_glyphs = 1;       // score glyphs learned per broadcast check the OCR (GlyphBank)
+  float bug_glyph_match = 0.85f;     // ... correlation that reads a stored glyph
+  std::uint8_t bug_paddle = 1;       // PaddleOCR re-reads each word when its model is present
+  std::uint8_t bug_provider = 1;     // the provider's live or final score steers the score vote
+  std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
+  std::uint8_t pad[1]{};             // explicit, so profiles round-trip byte for byte
 };
 
 // Config.layers: overlay pieces the user can switch off.

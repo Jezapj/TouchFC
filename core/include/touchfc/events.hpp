@@ -1,5 +1,6 @@
 #pragma once
 
+#include "touchfc/match_info.hpp"
 #include "touchfc/types.hpp"
 
 #include <cmath>
@@ -109,6 +110,9 @@ inline TeamRatings team_ratings(const TeamStats& s, int t) noexcept {
 }
 
 inline constexpr float kXgMax = 0.99f;
+inline constexpr float kPenaltyXg = 0.76f;     // a penalty's conversion rate
+inline constexpr float kFreeKickXg = 0.07f;    // a direct free kick's
+inline constexpr float kHeaderXgMult = 0.6f;   // a header against a shot from the same spot
 
 // One opponent's share of the pressure on a shot or final ball from (x, y) at
 // the goal at gx: 1 within 2 m, fading to 0 at 6 m; an outfielder standing in
@@ -219,9 +223,10 @@ class EventDetector {
   }
 
   // A goal on the scorebug credits the last shot within 45 s (the bug changes
-  // well after the ball goes in).
-  void goal(float t_s, const EventParams& p) noexcept {
-    if (last_shot_track_ && t_s - last_shot_t_ < 45.f) {
+  // well after the ball goes in); lag_s more when the goal came late (the
+  // provider's, taken once the clock was past it).
+  void goal(float t_s, const EventParams& p, float lag_s = 0.f) noexcept {
+    if (last_shot_track_ && t_s - last_shot_t_ < 45.f + lag_s) {
       rate(last_shot_track_, last_shot_team_, p.rating_goal);
       last_shot_track_ = 0;
     }
@@ -229,17 +234,28 @@ class EventDetector {
 
   // A goal on the scorebug with no shot seen: one is added from where the
   // scoring team last had the ball inside shot_zone_m of that goal in the
-  // last minute, else from the penalty spot under some pressure.
-  int goal_shot(float t_s, std::uint8_t team, Event* out, const EventParams& p) noexcept {
+  // minute before it, else from a spot by kind. The goal was scored lag_s
+  // before t_s (0 for the scorebug's; a touch after it, the restart, does not
+  // count). kind (GoalKind, from the provider) sets the xG where it says how:
+  // a penalty 0.76 from the spot, a direct free kick 0.07, a header 0.6 of a
+  // shot from there (8 m out unseen). An own goal adds no shot.
+  int goal_shot(float t_s, std::uint8_t team, Event* out, const EventParams& p, std::uint8_t kind = 0,
+                float lag_s = 0.f) noexcept {
     const int team_i = team - 1;
-    if (team_i < 0 || team_i > 1) return 0;
+    if (team_i < 0 || team_i > 1 || kind == kGoalOwn) return 0;
     const float gx = dir_of(team, p) >= 0 ? 52.5f : -52.5f;
+    const float tg = t_s - lag_s;
     const Touch& k = touch_[team_i];
-    const bool seen = k.track && t_s - k.t <= 60.f && std::hypot(gx - k.x, k.y) <= p.shot_zone_m;
-    const float x = seen ? k.x : (gx > 0.f ? gx - 11.f : gx + 11.f), y = seen ? k.y : 0.f;
-    const float t = seen ? k.t : t_s;
+    const bool seen = kind != kGoalPenalty && k.track && k.t <= tg + 5.f && tg - k.t <= 60.f &&
+                      std::hypot(gx - k.x, k.y) <= p.shot_zone_m;
+    const float out_m = kind == kGoalHeader ? 8.f : kind == kGoalFreeKick ? 22.f : 11.f;
+    const float x = seen ? k.x : (gx > 0.f ? gx - out_m : gx + out_m), y = seen ? k.y : 0.f;
+    const float t = seen ? k.t : tg;
     ++stats_.shots[team_i];
-    last_shot_xg_ = shot_xg(x, y, gx, seen ? k.press : 1.f);
+    last_shot_xg_ = kind == kGoalPenalty    ? kPenaltyXg
+                    : kind == kGoalFreeKick ? kFreeKickXg
+                    : kind == kGoalHeader   ? kHeaderXgMult * shot_xg(x, y, gx, seen ? k.press : 0.f)
+                                            : shot_xg(x, y, gx, seen ? k.press : 1.f);
     stats_.xg[team_i] += last_shot_xg_;
     if (seen) {
       if (TrackStats* ts = slot(k.track, team)) ++ts->shots;

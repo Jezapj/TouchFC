@@ -1175,6 +1175,11 @@ void Pipeline::seed_kits(const Config& cfg) {
 void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
   if (const MatchInfo* m = match_t3_.try_read()) {
     match_ = *m;
+    // New score boxes, or a score just confirmed: a new pixel reference.
+    if (match_.score_ref_seq != score_ref_seq_) {
+      score_ref_seq_ = match_.score_ref_seq;
+      score_watch_.set(match_.score_box);
+    }
     if (match_.clock_ms != clock_ref_ms_) {
       clock_ref_ms_ = match_.clock_ms;
       clock_ref_t_ = play_t_s_;
@@ -1182,19 +1187,30 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
     for (int s = 0; s < 2; ++s) {
       const std::int16_t sc = match_.team[s].score;
       if (last_score_[s] >= 0 && sc > last_score_[s]) {
+        // The newest goal of this side: a provider goal taken late says how
+        // late (the search goes back that much further) and how it was
+        // scored (the xG of a shot added for it).
+        const GoalInfo* gi = nullptr;
+        for (int k = static_cast<int>(match_.goal_n) - 1; k >= 0 && !gi; --k)
+          if (match_.goals[k].side == s) gi = &match_.goals[k];
+        const float lag = gi ? static_cast<float>(gi->lag_s) : 0.f;
+        const std::uint8_t kind = gi ? gi->kind : kGoalUnknown;
         Event e{};
         e.type = EventType::Goal;
         e.status = EventStatus::Confirmed;
         e.team = static_cast<std::uint8_t>(s + 1);
-        e.match_ms_start = e.match_ms_end = static_cast<std::int32_t>(play_t_s_ * 1000.f);
+        e.match_ms_start = e.match_ms_end = static_cast<std::int32_t>((play_t_s_ - lag) * 1000.f);
         // The scoring team's last shot within 45 s becomes a goal in the log
         // (the bug changes well after the ball goes in). Other event kinds
-        // run on another clock, so only passes and shots end the search.
+        // run on another clock, so only passes and shots end the search. An
+        // own goal has no shot of the scoring team.
         bool shot = false;
-        for (int k = poss_n_ - 1; k >= 0 && !shot; --k) {
+        const std::int32_t now_ms = static_cast<std::int32_t>(play_t_s_ * 1000.f);
+        for (int k = poss_n_ - 1; k >= 0 && !shot && kind != kGoalOwn; --k) {
           Event& sh = poss_events_[k];
           if (sh.type != EventType::Shot && sh.type != EventType::Pass) continue;
-          if (e.match_ms_end - sh.match_ms_end > 45000) break;
+          if (lag > 0.f && sh.match_ms_end > e.match_ms_end + 5000) continue;  // after it: the restart
+          if (now_ms - sh.match_ms_end > 45000 + static_cast<std::int32_t>(lag * 1000.f)) break;
           if (sh.type == EventType::Shot && sh.team == e.team) {
             sh.result = EventResult::Goal;
             shot = true;
@@ -1209,12 +1225,14 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
         flow_.set_bin(flow_bin());
         Event added{};
         if (shot) {
-          events_.goal(play_t_s_, ep);
-        } else if (events_.goal_shot(play_t_s_, e.team, &added, ep)) {
+          events_.goal(play_t_s_, ep, lag);
+        } else if (events_.goal_shot(play_t_s_, e.team, &added, ep, kind, lag)) {
           // No shot was seen: one is added where the team last had the ball.
           log_event(added);
           flow_.shot(e.team, events_.last_shot_xg());
-          log_line("goal with no shot seen: shot added, xG " + std::to_string(events_.last_shot_xg()));
+          log_line("goal with no shot seen: shot added, xG " + std::to_string(events_.last_shot_xg()) +
+                   (kind == kGoalPenalty ? " (penalty)" : kind == kGoalHeader ? " (header)"
+                    : kind == kGoalFreeKick ? " (free kick)" : ""));
         }
         log_event(e);
         flow_.goal(e.team);
@@ -1228,6 +1246,15 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
   seed_kits(cfg);
 
   const int W = static_cast<int>(slot.meta.width), H = static_cast<int>(slot.meta.height);
+  // Video time (as update_play): the clock model on T7 runs on it.
+  const std::int64_t vt = live_ ? last_track_t_ns_ : slot.meta.pts_ns;
+  video_ns_.store(vt, std::memory_order_relaxed);
+  // The score digits' pixels: a change asks for a read at once.
+  if (score_watch_.frame(slot.bgra.get(), W, H, static_cast<int>(slot.stride), vt, cfg.bug_px_change,
+                         static_cast<std::int64_t>(cfg.bug_px_hold_ms) * 1000000LL))
+    ocr_again_.store(true, std::memory_order_relaxed);
+  for (int s = 0; s < 2; ++s)
+    score_px_[s].store(static_cast<std::uint8_t>(score_watch_.state(s)), std::memory_order_relaxed);
   const std::int32_t* roi = manual_roi_;
   if (manual_roi_[2] <= 0) {
     if (!roi_finder_.done() && slot.scene == static_cast<std::uint8_t>(Scene::Wide))
@@ -1263,6 +1290,9 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
     const int y0 = std::clamp(static_cast<int>(roi[1]), 0, H - 1);
     c.w = std::min({static_cast<int>(roi[2]), W - x0, OcrCrop::kMaxW});
     c.h = std::min({static_cast<int>(roi[3]), H - y0, OcrCrop::kMaxH});
+    c.x0 = x0;
+    c.y0 = y0;
+    c.t_ns = vt;
     for (int k = 0; k < 4; ++k) c.roi[k] = roi[k];
     for (int y = 0; y < c.h; ++y)
       std::memcpy(c.px.get() + static_cast<std::size_t>(y) * static_cast<std::size_t>(c.w) * 4,

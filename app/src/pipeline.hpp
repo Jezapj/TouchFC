@@ -43,6 +43,8 @@ struct OcrCrop {
   std::atomic<bool> busy{false};
   int w = 0;
   int h = 0;
+  int x0 = 0, y0 = 0;    // crop origin in the frame
+  std::int64_t t_ns = 0;  // video time of the frame (pts in a replay, capture clock live)
   std::int32_t roi[4]{};
   std::unique_ptr<std::uint8_t[]> px{new std::uint8_t[kMaxW * kMaxH * 4]};
 };
@@ -76,6 +78,10 @@ class Pipeline {
   OcrCrop& ocr_crop(std::uint32_t i) noexcept { return crops_[i & 1]; }
   // T7: the last read needs a second look (a changed score); read again at once.
   void ocr_again() noexcept { ocr_again_.store(true, std::memory_order_relaxed); }
+  // T7: the score digits' pixels, per side (ScoreWatch::state: 0 unwatched,
+  // 1 as when confirmed, 2 changed), and the last frame's video time.
+  int score_px(int side) const noexcept { return score_px_[side & 1].load(std::memory_order_relaxed); }
+  std::int64_t video_ns() const noexcept { return video_ns_.load(std::memory_order_relaxed); }
   TripleBuffer<MatchInfo>& match_t3() noexcept { return match_t3_; }
   TripleBuffer<MatchInfo>& match_ui() noexcept { return match_ui_; }
   // M15: T3 writes the ring and posts requests; T7 fills clips; present plays.
@@ -170,6 +176,10 @@ class Pipeline {
   BallPicker ball_pick_{};
   std::int64_t ball_t0_ = -1;
   std::atomic<bool> ocr_again_{false};
+  ScoreWatch score_watch_{};
+  std::uint32_t score_ref_seq_ = 0;
+  std::atomic<std::uint8_t> score_px_[2]{};
+  std::atomic<std::int64_t> video_ns_{0};
   void update_play(FrameSlot& slot, const Config& cfg);
   void update_match(FrameSlot& slot, const Config& cfg);
   void seed_kits(const Config& cfg);

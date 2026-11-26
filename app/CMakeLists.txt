@@ -60,6 +60,7 @@ add_executable(touchfc
   src/ort_detector.cpp
   src/http_win.cpp
   src/ocr_win.cpp
+  src/text_rec.cpp
   src/jpeg_win.cpp
   src/services.cpp
   src/shell_win.cpp)

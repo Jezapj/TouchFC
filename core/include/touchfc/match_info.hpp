@@ -49,6 +49,10 @@ struct TeamInfo {
 
 enum class MatchSource : std::uint8_t { None = 0, Scorebug = 1, Manual = 2, File = 3 };
 
+// How a goal was scored, from the provider's play type.
+enum GoalKind : std::uint8_t { kGoalUnknown = 0, kGoalOpen = 1, kGoalPenalty = 2, kGoalHeader = 3, kGoalFreeKick = 4,
+                               kGoalOwn = 5 };
+
 // A goal seen on the scorebug. The name comes later: from the caption beside
 // the scorebug (OCR), else from the provider.
 struct GoalInfo {
@@ -58,7 +62,10 @@ struct GoalInfo {
   std::uint8_t minute = 0;  // scorebug clock, 0 unknown
   std::uint8_t source = 0;  // 0 none yet, 1 OCR, 2 provider
   std::uint8_t own_goal = 0;
-  std::uint8_t pad[3]{};
+  std::uint8_t kind = kGoalUnknown;  // GoalKind, from the provider
+  std::uint16_t sec = 0;     // provider's match clock, seconds
+  std::uint16_t lag_s = 0;   // taken from the provider this long after it was scored (0: seen on the scorebug)
+  std::uint8_t pad[2]{};
 };
 
 inline constexpr int kGoalsMax = 12;
@@ -79,6 +86,8 @@ struct MatchInfo {
   std::uint32_t goal_seq = 0;   // bumps when a goal is added or its scorer is named
   std::uint32_t goal_n = 0;
   GoalInfo goals[kGoalsMax]{};
+  std::int16_t score_box[2][4]{};  // where each score sits on the bug, frame pixels (x, y, w, h); w 0 unknown
+  std::uint32_t score_ref_seq = 0;  // bumps when T3 should take a new reference of those pixels (ScoreWatch)
 };
 
 static_assert(std::is_trivially_copyable_v<MatchInfo>);

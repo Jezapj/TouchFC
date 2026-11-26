@@ -14,6 +14,9 @@ struct ScorebugRead {
   int home_score = -1;
   int away_score = -1;
   int clock_ms = -1;
+  // Where each score was read (home, away; x, y, w, h in the words'
+  // pixels); w 0 when not known (a side not read, or the flat text parse).
+  float box[2][4]{};
 };
 
 namespace detail {
@@ -331,6 +334,12 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
   auto row = [](const Tok& a, const Tok& b) {
     return std::fabs(a.cy - b.cy) <= 0.5f * (a.h > b.h ? a.h : b.h);
   };
+  auto box_of = [](const Tok& k, float* b) {
+    b[0] = k.x0;
+    b[1] = k.cy - 0.5f * k.h;
+    b[2] = k.x1 - k.x0;
+    b[3] = k.h;
+  };
   // "26 1" or "2 61": three digits close together on a row are two scores
   // with the logo between them read as a digit; the two-digit word loses it.
   for (int p = 0; p < n; ++p) {
@@ -410,9 +419,10 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
     code_of[bm] = bc;
   }
   if (hinted) {
-    int sc[2] = {-1, -1}, at[2] = {-1, -1};
+    int sc[2] = {-1, -1}, at[2] = {-1, -1}, tk[2] = {-1, -1};  // tk: the score's token
     for (int c = 0; c < n; ++c)
-      if (side[c] >= 0 && score_of[c] >= 0 && at[side[c]] < 0) at[side[c]] = c, sc[side[c]] = t[score_of[c]].value;
+      if (side[c] >= 0 && score_of[c] >= 0 && at[side[c]] < 0)
+        at[side[c]] = c, tk[side[c]] = score_of[c], sc[side[c]] = t[score_of[c]].value;
     if (sc[0] < 0 && sc[1] < 0) return false;
     if (sc[0] < 0 || sc[1] < 0) {
       const int known = sc[0] >= 0 ? 0 : 1, c = at[known], m = score_of[c];
@@ -436,7 +446,7 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
         }
         if (d >= 0.f && d < bd) bd = d, best = u;
       }
-      if (best >= 0) sc[1 - known] = t[best].value;
+      if (best >= 0) sc[1 - known] = t[best].value, tk[1 - known] = best;
     }
     // More than one goal off the score on show: a crest or logo by a code
     // may have been read as a digit and paired. Each code's candidates are
@@ -473,9 +483,11 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
               best_step = st, best_skip = s0 + s1, b0 = u0, b1 = u1;
           }
         }
-        if (b0 >= 0 && best_step <= 2) sc[0] = t[b0].value, sc[1] = t[b1].value;
+        if (b0 >= 0 && best_step <= 2) sc[0] = t[b0].value, sc[1] = t[b1].value, tk[0] = b0, tk[1] = b1;
       }
     }
+    for (int s = 0; s < 2; ++s)
+      if (tk[s] >= 0) box_of(t[tk[s]], out.box[s]);
     std::snprintf(out.home, sizeof(out.home), "%s", hint_home);
     std::snprintf(out.away, sizeof(out.away), "%s", hint_away);
     out.home_score = sc[0];
@@ -502,6 +514,8 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
       std::snprintf(out.away, sizeof(out.away), "%s", B.s);
       out.home_score = SA.value;
       out.away_score = SB.value;
+      box_of(SA, out.box[0]);
+      box_of(SB, out.box[1]);
       return true;
     }
   }
@@ -547,11 +561,15 @@ inline int code_name_score(const char* code, const char* name) noexcept {
 // jump like 2-1 to 16-1, a logo read as a digit; both sides at once) takes
 // `jump` reads at the normal cadence, with no quick re-read. The first score
 // read takes 2, or `jump` past 9 goals. A read of the score on show in
-// between starts the count again.
+// between starts the count again. seen: the pixels of the changed score did
+// change (ScoreWatch), or are not watched; a goal read where they did not is
+// most likely a misread, and takes `jump` reads too.
 class ScoreVote {
  public:
   // cur: the score on show (-1 unknown). True when h, a should replace it.
-  bool add(int cur_h, int cur_a, int h, int a, int jump = 6) noexcept {
+  // prior: the provider's view (provider_prior): 1 a fit counts at once, -1
+  // a change it rules out needs twice the jump reads.
+  bool add(int cur_h, int cur_a, int h, int a, int jump = 6, bool seen = true, int prior = 0) noexcept {
     if (h == cur_h && a == cur_a) {
       run_ = 0;
       return false;
@@ -560,8 +578,10 @@ class ScoreVote {
     else h_ = h, a_ = a, run_ = 1;
     if (jump < 3) jump = 3;
     const int st = score_step(cur_h, cur_a, h, a);
-    if (cur_h < 0 || cur_a < 0) need_ = h > 9 || a > 9 ? jump : 2;
-    else need_ = st == 1 ? 2 : st == 2 ? 3 : jump;
+    if (prior < 0) need_ = 2 * jump;
+    else if (prior > 0 && (seen || cur_h < 0 || cur_a < 0)) need_ = 1;
+    else if (cur_h < 0 || cur_a < 0) need_ = h > 9 || a > 9 ? jump : 2;
+    else need_ = !seen ? jump : st == 1 ? 2 : st == 2 ? 3 : jump;
     if (run_ < need_) return false;
     run_ = 0;
     return true;
@@ -571,6 +591,96 @@ class ScoreVote {
 
  private:
   int h_ = -1, a_ = -1, run_ = 0, need_ = 2;
+};
+
+// Watches the pixels of the two score digits (boxes from the OCR words), a
+// check on the score that does not come from the OCR. A reference is taken
+// when the score on show is confirmed; a side whose pixels then differ from
+// it (mean luma change per cell over `thresh`) for `hold` is changed. That
+// asks for a read at once, and again every 3 s while it stays changed and
+// unexplained, so an update the OCR missed is read again. Fixed storage, no
+// allocation (T3).
+class ScoreWatch {
+ public:
+  static constexpr int kG = 6;  // cells across and down a digit box
+
+  // New boxes (frame pixels; w 0: that side unwatched): the reference is
+  // taken from the next frame.
+  void set(const std::int16_t box[2][4]) noexcept {
+    for (int s = 0; s < 2; ++s) {
+      for (int k = 0; k < 4; ++k) box_[s][k] = box[s][k];
+      has_ref_[s] = false;
+      changed_[s] = false;
+      since_[s] = -1;
+    }
+    last_ask_ = -1;
+  }
+  // 0 unwatched (no box or no reference yet), 1 as when confirmed, 2 changed.
+  int state(int side) const noexcept {
+    return box_[side][2] <= 0 || !has_ref_[side] ? 0 : changed_[side] ? 2 : 1;
+  }
+
+  // Per frame; true when a read should be made now.
+  bool frame(const std::uint8_t* bgra, int w, int h, int stride, std::int64_t t_ns, float thresh,
+             std::int64_t hold_ns) noexcept {
+    bool ask = false;
+    for (int s = 0; s < 2; ++s) {
+      std::uint8_t sig[kG * kG];
+      if (!sample(bgra, w, h, stride, box_[s], sig)) continue;
+      if (!has_ref_[s]) {
+        for (int k = 0; k < kG * kG; ++k) ref_[s][k] = sig[k];
+        has_ref_[s] = true;
+        continue;
+      }
+      int sum = 0;
+      for (int k = 0; k < kG * kG; ++k) sum += sig[k] > ref_[s][k] ? sig[k] - ref_[s][k] : ref_[s][k] - sig[k];
+      const bool diff = static_cast<float>(sum) / (kG * kG) > thresh;
+      if (!diff) {
+        changed_[s] = false;
+        since_[s] = -1;
+        continue;
+      }
+      if (since_[s] < 0) since_[s] = t_ns;
+      if (!changed_[s] && t_ns - since_[s] >= hold_ns) {
+        changed_[s] = true;
+        ask = true;
+      }
+    }
+    // Still changed with no new reference: ask again every 3 s.
+    if (!ask && (changed_[0] || changed_[1]) && last_ask_ >= 0 && t_ns - last_ask_ >= 3000000000LL) ask = true;
+    if (ask) last_ask_ = t_ns;
+    return ask;
+  }
+
+  // Mean luma of kG x kG cells over the box, a quarter of its height padded
+  // around it (the digit may shift a little). False when not in the frame.
+  static bool sample(const std::uint8_t* bgra, int w, int h, int stride, const std::int16_t* b,
+                     std::uint8_t* sig) noexcept {
+    if (b[2] <= 0 || b[3] <= 0) return false;
+    const int pad = b[3] / 4;
+    const int x0 = b[0] - pad, y0 = b[1] - pad, bw = b[2] + 2 * pad, bh = b[3] + 2 * pad;
+    if (x0 < 0 || y0 < 0 || x0 + bw > w || y0 + bh > h || bw < kG || bh < kG) return false;
+    for (int cy = 0; cy < kG; ++cy)
+      for (int cx = 0; cx < kG; ++cx) {
+        const int ax = x0 + cx * bw / kG, bx = x0 + (cx + 1) * bw / kG;
+        const int ay = y0 + cy * bh / kG, by = y0 + (cy + 1) * bh / kG;
+        int sum = 0, n = 0;
+        for (int y = ay; y < by; ++y) {
+          const std::uint8_t* p = bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride) + ax * 4;
+          for (int x = ax; x < bx; ++x, p += 4, ++n) sum += (p[0] + 2 * p[1] + p[2]) >> 2;
+        }
+        sig[cy * kG + cx] = static_cast<std::uint8_t>(n ? sum / n : 0);
+      }
+    return true;
+  }
+
+ private:
+  std::int16_t box_[2][4]{};
+  std::uint8_t ref_[2][kG * kG]{};
+  bool has_ref_[2]{};
+  bool changed_[2]{};
+  std::int64_t since_[2] = {-1, -1};
+  std::int64_t last_ask_ = -1;
 };
 
 // Confident when the same codes are read N times in a row.

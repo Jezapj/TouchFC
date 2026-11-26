@@ -1,8 +1,11 @@
 #pragma once
 
 #include "touchfc/espn.hpp"
+#include "touchfc/glyph_bank.hpp"
+#include "touchfc/match_clock.hpp"
 #include "touchfc/match_info.hpp"
 #include "touchfc/mini_replay.hpp"
+#include "touchfc/provider_check.hpp"
 #include "touchfc/scorebug.hpp"
 
 #include <atomic>
@@ -16,6 +19,7 @@
 namespace touchfc {
 
 class Pipeline;
+struct OcrCrop;
 
 struct ServiceCmd {
   enum class Kind : std::uint8_t { SetLeague, SetTeams, ClearTeams, Refresh, Sub, PlayLog };
@@ -89,7 +93,15 @@ class Services {
   void load_teams();
   void identify(std::uint32_t home, std::uint32_t away, MatchSource src);
   void fetch_summary(bool fresh);
-  bool on_read(const char* text, const std::vector<BugWord>& words);
+  // crop: the pixels read (video time, origin in the frame).
+  bool on_read(const char* text, const std::vector<BugWord>& words, const OcrCrop& crop);
+  void tick_clock();
+  void provider_sync();
+  bool resolve_codes(const std::string& league, const std::vector<espn::TeamEntry>& list, const char* const codes[2],
+                     std::uint32_t ids[2], bool log);
+  int code_candidates(const std::string& league, const std::vector<espn::TeamEntry>& list, const char* code,
+                      std::uint32_t known, std::uint32_t out[4]);
+  bool has_fixture(const std::string& league, std::uint32_t home, std::uint32_t away);
   void publish();
   void serve_clips();
   void status(const std::string& s);
@@ -108,6 +120,11 @@ class Services {
   nlohmann::json overrides_;
   ScorebugVote vote_;
   ScoreVote score_vote_;
+  MatchClock clock_;
+  int px_agree_n_ = 0;  // reads of the score on show while its pixels say changed
+  GlyphBank glyphs_[2];  // per side: this broadcast's score glyphs
+  ProviderScore prov_;   // the provider's live or final score for the fixture
+  std::int64_t prov_ahead_s_ = -1;  // since when the provider has been ahead of the score on show
   std::string last_unparsed_;
   ClipReq clip_wait_[4]{};  // requests waiting for t + 1.5 s to reach the ring
   int clip_wait_n_ = 0;

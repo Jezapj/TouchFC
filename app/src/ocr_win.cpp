@@ -114,11 +114,11 @@ bool Ocr::read(const std::uint8_t* bgra, int w, int h, int stride, std::string& 
         const auto r = word.BoundingRect();
         words.push_back({r.X, r.Y + 0.5f * r.Height, r.Height, winrt::to_string(word.Text())});
         if (out_words) {
-          BugWord b;
-          b.x = r.X;
-          b.y = r.Y;
-          b.w = r.Width;
-          b.h = r.Height;
+          BugWord b;  // in crop pixels, not the upscaled image's
+          b.x = r.X / static_cast<float>(k);
+          b.y = r.Y / static_cast<float>(k);
+          b.w = r.Width / static_cast<float>(k);
+          b.h = r.Height / static_cast<float>(k);
           std::snprintf(b.s, sizeof(b.s), "%s", words.back().s.c_str());
           out_words->push_back(b);
         }

@@ -5,12 +5,16 @@
 #include "log.hpp"
 #include "ocr_win.hpp"
 #include "pipeline.hpp"
+#include "text_rec.hpp"
 
+#include "touchfc/leagues.hpp"
 #include "touchfc/scorebug.hpp"
 
 #include <winrt/base.h>
 
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 
@@ -147,6 +151,8 @@ void Services::identify(std::uint32_t home, std::uint32_t away, MatchSource src)
     m.teams_ok = m.team[0].provider_id && m.team[1].provider_id ? 1 : 0;
   }
   m_ = m;
+  prov_ = {};
+  for (GlyphBank& g : glyphs_) g.clear();
   status(found ? std::string("fixture ") + m_.team[0].code + " v " + m_.team[1].code
                : "no fixture on " + date_ + "; teams set, no lineup");
   if (found) fetch_summary(false);
@@ -169,7 +175,8 @@ void Services::fetch_summary(bool fresh) {
   if (!m_.event_id) return;
   std::string body, err;
   const std::string key = std::string("espn/") + m_.league + "_sum_" + std::to_string(m_.event_id);
-  const int max_age = m_.lineup_ok ? -1 : fresh ? 0 : 120;
+  // Kept for good once the lineups are out and the match is not in play.
+  const int max_age = fresh ? 0 : m_.lineup_ok && prov_.state != 1 && prov_.state != 2 ? -1 : 120;
   last_poll_s_ = now_s();
   if (!cached_get(espn::url_summary(m_.league, m_.event_id), key, max_age, body, err)) {
     status("summary: " + err);
@@ -183,6 +190,17 @@ void Services::fetch_summary(bool fresh) {
     return;
   }
   if (m_.lineup_ok && !had) status("lineups loaded");
+  ProviderScore p;
+  try {
+    if (espn::parse_provider(body, m_, p)) {
+      if (p.state != prov_.state || p.score[0] != prov_.score[0] || p.score[1] != prov_.score[1])
+        log_line("provider: " + std::string(p.state == 2 ? "in play " : p.state == 3 ? "final " : "not started ") +
+                 std::to_string(p.score[0]) + "-" + std::to_string(p.score[1]) + ", " + std::to_string(p.n) +
+                 " scoring plays");
+      prov_ = p;
+    }
+  } catch (...) {
+  }
   dirty_ = true;
 }
 
@@ -246,7 +264,8 @@ void Services::resolve_goals() {
       log_line(std::string("scorer from the caption: ") + g.name);
       continue;
     }
-    if (age < 30 || !m_.event_id || goal_tries_[i] >= 5 || now - goal_try_s_ < 30) continue;
+    // A finished match: the provider has every goal already.
+    if ((age < 30 && prov_.state != 3) || !m_.event_id || goal_tries_[i] >= 5 || now - goal_try_s_ < 30) continue;
     ++goal_tries_[i];
     goal_try_s_ = now;
     std::string body, err;
@@ -276,8 +295,96 @@ void Services::resolve_goals() {
   }
 }
 
+// The clock on show from the model at the latest frame's video time; a
+// publish only when the shown second changes.
+void Services::tick_clock() {
+  if (!clock_.locked() || !pipe_.config().load().bug_clock_model) return;
+  const int c = clock_.at(pipe_.video_ns());
+  if (c >= 0 && (m_.clock_ms < 0 || c / 1000 != m_.clock_ms / 1000)) {
+    m_.clock_ms = c;
+    dirty_ = true;
+  }
+}
+
+// The provider has a goal the scorebug has not shown. With the match clock
+// and the plays known, it is taken once the clock is past the goal's time
+// by the wait (the scorebug and the shot detector get that long to find it;
+// a stream behind live is behind on the clock too). Without them (live
+// only), once the provider has been ahead that long. Each goal comes with
+// the provider's scorer, minute and kind (the xG of the shot T3 adds), and
+// how late it is (how far back T3 looks for the shot).
+void Services::provider_sync() {
+  const Config cfg = pipe_.config().load();
+  if (!cfg.bug_provider || !m_.teams_ok || m_.source == MatchSource::Manual || prov_.state < 2) {
+    prov_ahead_s_ = -1;
+    return;
+  }
+  const int wait_s = cfg.bug_provider_wait_s;
+  int want[2] = {-1, -1};
+  bool ahead = false, timed = false;
+  for (int s = 0; s < 2; ++s) {
+    int due = provider_due(prov_, s, m_.clock_ms, wait_s * 1000);
+    if (due < 0 && prov_.state == 2) {
+      due = prov_.score[s];
+      timed = true;
+    }
+    want[s] = due;
+    ahead = ahead || (due >= 0 && due > m_.team[s].score);
+  }
+  if (!ahead) {
+    prov_ahead_s_ = -1;
+    return;
+  }
+  if (timed) {
+    const std::int64_t now = now_s();
+    if (prov_ahead_s_ < 0) {
+      prov_ahead_s_ = now;
+      pipe_.ocr_again();
+      return;
+    }
+    if (now - prov_ahead_s_ < wait_s) return;
+  }
+  prov_ahead_s_ = -1;
+  for (int s = 0; s < 2; ++s) {
+    if (want[s] < 0 || want[s] <= m_.team[s].score) continue;
+    // From an unknown score: no banners, the score only.
+    if (m_.team[s].score >= 0)
+      for (int k = m_.team[s].score; k < want[s]; ++k) {
+        const std::uint32_t before = m_.goal_n;
+        add_goal(s);
+        if (m_.goal_n == before) continue;
+        GoalInfo& g = m_.goals[m_.goal_n - 1];
+        g.lag_s = static_cast<std::uint16_t>(wait_s);
+        if (const GoalInfo* pl = provider_play(prov_, s, k)) {
+          std::memcpy(g.name, pl->name, sizeof(g.name));
+          g.minute = pl->minute;
+          g.sec = pl->sec;
+          g.kind = pl->kind;
+          g.own_goal = pl->own_goal;
+          g.source = g.name[0] ? 2 : 0;
+          if (m_.clock_ms >= 0) {
+            const int late = m_.clock_ms / 1000 - pl->sec;
+            g.lag_s = static_cast<std::uint16_t>(std::clamp(late, 0, 600));
+          }
+          for (const TeamInfo& t : m_.team)
+            for (int q = 0; q < t.n; ++q)
+              if (g.name[0] && std::strcmp(t.squad[q].name, g.name) == 0) g.jersey = t.squad[q].jersey;
+          log_line(std::string("goal from the provider: ") + m_.team[s].code + " " + std::to_string(g.minute) +
+                   "' " + g.name + (g.kind == kGoalPenalty ? " (penalty)" : g.kind == kGoalOwn ? " (own goal)" : ""));
+        }
+      }
+    m_.team[s].score = static_cast<std::int16_t>(want[s]);
+  }
+  status(std::string("score from the provider: ") + m_.team[0].code + " " + std::to_string(m_.team[0].score) + "-" +
+         std::to_string(m_.team[1].score) + " " + m_.team[1].code + " (not seen on the scorebug)");
+  ++m_.score_ref_seq;  // the pixels on show are the new score's
+  dirty_ = true;
+}
+
 // False when the text holds no score pattern.
-bool Services::on_read(const char* text, const std::vector<BugWord>& words) {
+bool Services::on_read(const char* text, const std::vector<BugWord>& words, const OcrCrop& crop) {
+  const std::int64_t t_ns = crop.t_ns;
+  const int ox = crop.x0, oy = crop.y0;
   {
     int side = 0, idx = 0;
     if (find_player(text, m_, side, idx)) {
@@ -305,7 +412,13 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words) {
       }
     }
   }
-  if (r.clock_ms >= 0 && r.clock_ms != m_.clock_ms) {
+  const Config cfg = pipe_.config().load();
+  if (cfg.bug_clock_model) {
+    // The clock model takes the read; tick_clock shows it.
+    clock_.read(r.clock_ms, t_ns);
+    if (clock_.pending(t_ns)) pipe_.ocr_again();
+    tick_clock();
+  } else if (r.clock_ms >= 0 && r.clock_ms != m_.clock_ms) {
     m_.clock_ms = r.clock_ms;
     dirty_ = true;
   }
@@ -314,10 +427,81 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words) {
   const bool both = r.home_score >= 0 && r.away_score >= 0;
   if (r.home_score < 0) r.home_score = m_.team[hs].score;
   if (r.away_score < 0) r.away_score = m_.team[as].score;
+  // Where the scores sit, in frame pixels, for the pixel watch on T3. A box
+  // that moved (a new layout) gives it a new reference.
+  bool new_ref = false;
+  if (m_.teams_ok)
+    for (int s = 0; s < 2; ++s) {
+      if (r.box[s][2] <= 0.f) continue;
+      const std::int16_t b[4] = {static_cast<std::int16_t>(std::lround(r.box[s][0]) + ox),
+                                 static_cast<std::int16_t>(std::lround(r.box[s][1]) + oy),
+                                 static_cast<std::int16_t>(std::lround(r.box[s][2])),
+                                 static_cast<std::int16_t>(std::lround(r.box[s][3]))};
+      const std::int16_t* o = m_.score_box[s];
+      bool moved = o[2] <= 0;
+      for (int k = 0; k < 4; ++k) moved = moved || std::abs(b[k] - o[k]) > 3;
+      // A new layout (moved by half a digit, or another size): new glyphs.
+      if (o[2] > 0 && (std::abs((b[0] + b[2] / 2) - (o[0] + o[2] / 2)) > o[3] / 2 ||
+                       std::abs((b[1] + b[3] / 2) - (o[1] + o[3] / 2)) > o[3] / 2 || std::abs(b[3] - o[3]) * 4 > o[3]))
+        glyphs_[s].clear();
+      if (moved) {
+        std::memcpy(m_.score_box[s], b, sizeof(b));
+        new_ref = true;
+      }
+    }
+  // Pixel evidence for the vote: a side whose score was read changed must
+  // show changed pixels, unless it is not watched.
+  const int cur[2] = {m_.team[hs].score, m_.team[as].score};
+  const int said[2] = {r.home_score, r.away_score};  // what the OCR read
+  // Glyphs: the score pixels against how this broadcast's scores looked when
+  // confirmed. A known glyph corrects the OCR (not back to the score on show
+  // while the pixels say changed); an unknown one with the OCR still reading
+  // the score on show asks for a read.
+  float pat[2][GlyphBank::kN];
+  bool has_pat[2] = {false, false};
+  int rd[2] = {said[0], said[1]};
+  if (cfg.bug_glyphs && m_.teams_ok)
+    for (int s = 0; s < 2; ++s) {
+      const std::int16_t* sb = m_.score_box[s];
+      if (sb[2] <= 0) continue;
+      const float b[4] = {static_cast<float>(sb[0] - ox), static_cast<float>(sb[1] - oy), static_cast<float>(sb[2]),
+                          static_cast<float>(sb[3])};
+      has_pat[s] = GlyphBank::patch(crop.px.get(), crop.w, crop.h, crop.w * 4, b, pat[s]);
+      if (!has_pat[s]) continue;
+      const GlyphView g = glyph_view(glyphs_[s], pat[s], cur[s], cfg.bug_glyph_match);
+      if (g.value >= 0 && g.value != rd[s] && !(g.value == cur[s] && pipe_.score_px(s) == 2)) {
+        log_line(std::string("glyph: ") + m_.team[s].code + " read " + std::to_string(rd[s]) + ", pixels say " +
+                 std::to_string(g.value));
+        rd[s] = g.value;
+      }
+      if (g.novel && rd[s] == cur[s]) pipe_.ocr_again();
+    }
+  r.home_score = rd[0];
+  r.away_score = rd[1];
+  bool seen = true;
+  for (int s = 0; s < 2; ++s)
+    if (rd[s] != cur[s] && pipe_.score_px(s) == 1) seen = false;
   // A changed score is read again at once and counts when the reads agree.
-  const bool changed = score_vote_.add(m_.team[hs].score, m_.team[as].score, r.home_score, r.away_score,
-                                       pipe_.config().load().bug_jump_reads);
+  // The provider: a change it agrees with counts at once, one it rules out
+  // needs more reads.
+  const int prior = cfg.bug_provider ? provider_prior(prov_, cur[0], cur[1], rd[0], rd[1], m_.clock_ms) : 0;
+  const bool changed = score_vote_.add(cur[0], cur[1], rd[0], rd[1], cfg.bug_jump_reads, seen, prior);
   if (score_vote_.pending()) pipe_.ocr_again();
+  if (changed && prior) log_line(prior > 0 ? "score: the provider agrees" : "score: changed against the provider");
+  // The score on show read again while its pixels say changed: after three
+  // such reads it was not a score change (a restyle or animation), so a new
+  // reference. Not at once: the OCR may be missing a real update.
+  if (rd[0] == cur[0] && rd[1] == cur[1] && (pipe_.score_px(0) == 2 || pipe_.score_px(1) == 2)) {
+    if (++px_agree_n_ >= 3) new_ref = true;
+  } else {
+    px_agree_n_ = 0;
+  }
+  if (changed) new_ref = true;
+  if (new_ref) {
+    px_agree_n_ = 0;
+    ++m_.score_ref_seq;
+    dirty_ = true;
+  }
   if (changed) {
     const int was[2] = {m_.team[hs].score, m_.team[as].score}, is[2] = {r.home_score, r.away_score};
     const int sides[2] = {hs, as};
@@ -329,24 +513,93 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words) {
     m_.team[as].score = static_cast<std::int16_t>(r.away_score);
     dirty_ = true;
   }
+  // Learn the glyph of a confirmed score: the OCR read it, nothing is waiting
+  // on a re-read and the pixels are as when it was confirmed.
+  if (cfg.bug_glyphs && !changed && !score_vote_.pending())
+    for (int s = 0; s < 2; ++s)
+      if (has_pat[s] && m_.team[s].score >= 0 && said[s] == m_.team[s].score && rd[s] == said[s] &&
+          pipe_.score_px(s) != 2)
+        glyphs_[s].learn(m_.team[s].score, pat[s]);
   if (!both) return true;
   if (!vote_.add(r) || m_.source == MatchSource::Manual || m_.source == MatchSource::Scorebug) return true;
-  // Codes to provider ids: data/team_codes.json overrides, then abbreviations.
-  const std::string league = this->league();
-  std::uint32_t ids[2] = {0, 0};
+  // Codes to provider ids in the league set; failing that, the other
+  // leagues (a cup tie shows on a league scorebug as often as not).
   const char* codes[2] = {vote_.home(), vote_.away()};
+  std::uint32_t ids[2] = {0, 0};
+  const std::string league = this->league();
+  if (!resolve_codes(league, teams(), codes, ids, true)) {
+    // A side the league set knows keeps that team (provider ids are the same
+    // in every league): a domestic side in a cup tie.
+    const std::uint32_t known[2] = {ids[0], ids[1]};
+    status(std::string("scorebug ") + codes[0] + " v " + codes[1] + ": not in " + league + ", searching other leagues");
+    publish();
+    std::string found;
+    std::vector<espn::TeamEntry> found_list;
+    std::uint32_t found_ids[2] = {0, 0};
+    for (int i = 0; i < kLeagueN; ++i) {
+      const std::string lg = kLeagues[i];
+      if (lg == league) continue;
+      std::string body, err;
+      std::vector<espn::TeamEntry> list;
+      if (!cached_get(espn::url_teams(lg.c_str()), "espn/" + lg + "_teams", 7 * 86400, body, err)) continue;
+      try {
+        list = espn::parse_teams(body);
+      } catch (...) {
+        continue;
+      }
+      // Each side's candidates, best first; the first pair with a fixture on
+      // the date wins, else the first pair of the first league that has one.
+      std::uint32_t cand[2][4];
+      int nc[2];
+      for (int s = 0; s < 2; ++s) nc[s] = code_candidates(lg, list, codes[s], known[s], cand[s]);
+      bool fixture = false;
+      for (int a = 0; a < nc[0] && !fixture; ++a)
+        for (int b = 0; b < nc[1] && !fixture; ++b) {
+          if (cand[0][a] == cand[1][b]) continue;
+          fixture = has_fixture(lg, cand[0][a], cand[1][b]);
+          if (found.empty() || fixture) {
+            if (found != lg) found_list = list;
+            found = lg;
+            found_ids[0] = cand[0][a];
+            found_ids[1] = cand[1][b];
+          }
+        }
+      if (fixture) break;
+    }
+    if (found.empty()) {
+      status(std::string("scorebug ") + codes[0] + " v " + codes[1] +
+             ": not in any league (add to data/team_codes.json or pick teams)");
+      m_.source = MatchSource::Scorebug;  // do not retry every read; manual still wins
+      return true;
+    }
+    log_line("scorebug " + std::string(codes[0]) + " v " + codes[1] + " found in " + found);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      league_ = found;
+      teams_ = std::move(found_list);
+    }
+    ids[0] = found_ids[0];
+    ids[1] = found_ids[1];
+  }
+  identify(ids[0], ids[1], MatchSource::Scorebug);
+  return true;
+}
+
+// Scorebug codes to provider ids in one league: data/team_codes.json
+// overrides, then abbreviations, then the one team whose name fits best.
+bool Services::resolve_codes(const std::string& league, const std::vector<espn::TeamEntry>& list,
+                             const char* const codes[2], std::uint32_t ids[2], bool log) {
   for (int s = 0; s < 2; ++s) {
+    ids[s] = 0;
     const auto lg = overrides_.find(league);
     if (lg != overrides_.end() && lg->is_object()) {
       const auto it = lg->find(codes[s]);
       if (it != lg->end() && it->is_string()) ids[s] = static_cast<std::uint32_t>(std::stoul(it->get<std::string>()));
     }
-    const auto list = teams();
     if (!ids[s])
       for (const auto& t : list)
         if (t.code == codes[s]) ids[s] = t.id;
     if (!ids[s]) {
-      // The provider spells it differently: the one team whose name fits best.
       int best = 0, ties = 0;
       for (const auto& t : list) {
         const int v = code_name_score(codes[s], t.name.c_str());
@@ -354,18 +607,60 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words) {
         else if (v == best) ++ties;
       }
       if (best < 2 || ties > 0) ids[s] = 0;
-      else log_line(std::string("scorebug code ") + codes[s] + " matched by team name");
+      else if (log) log_line(std::string("scorebug code ") + codes[s] + " matched by team name");
     }
   }
   if (ids[0] && ids[0] == ids[1]) ids[0] = ids[1] = 0;
-  if (!ids[0] || !ids[1]) {
-    status(std::string("scorebug ") + codes[0] + " v " + codes[1] + ": not in " + league +
-           " (add to data/team_codes.json or pick teams)");
-    m_.source = MatchSource::Scorebug;  // do not retry every read; manual still wins
-    return true;
+  return ids[0] && ids[1];
+}
+
+// One code's candidates in a league, best first, up to 4: the team the
+// league set matched (if this league has it), the data/team_codes.json
+// override, the abbreviation, then the one team whose name fits best.
+int Services::code_candidates(const std::string& league, const std::vector<espn::TeamEntry>& list, const char* code,
+                              std::uint32_t known, std::uint32_t out[4]) {
+  int n = 0;
+  auto add = [&](std::uint32_t id) {
+    if (!id || n >= 4) return;
+    for (int k = 0; k < n; ++k)
+      if (out[k] == id) return;
+    out[n++] = id;
+  };
+  for (const auto& t : list)
+    if (t.id == known) add(known);
+  const auto lg = overrides_.find(league);
+  if (lg != overrides_.end() && lg->is_object()) {
+    const auto it = lg->find(code);
+    if (it != lg->end() && it->is_string()) add(static_cast<std::uint32_t>(std::stoul(it->get<std::string>())));
   }
-  identify(ids[0], ids[1], MatchSource::Scorebug);
-  return true;
+  for (const auto& t : list)
+    if (t.code == code) add(t.id);
+  int best = 0, ties = 0;
+  std::uint32_t fit = 0;
+  for (const auto& t : list) {
+    const int v = code_name_score(code, t.name.c_str());
+    if (v > best) best = v, ties = 0, fit = t.id;
+    else if (v == best) ++ties;
+  }
+  if (best >= 2 && !ties) add(fit);
+  return n;
+}
+
+// A fixture between the two in the league on the date or a day either side.
+bool Services::has_fixture(const std::string& league, std::uint32_t home, std::uint32_t away) {
+  for (const int d : {0, -1, 1}) {
+    const std::string day = shift_day(date_, d);
+    std::string body, err;
+    if (!cached_get(espn::url_scoreboard(league.c_str(), day.c_str()), "espn/" + league + "_sb_" + day, 600, body,
+                    err))
+      continue;
+    MatchInfo m{};
+    try {
+      if (espn::parse_scoreboard(body, home, away, m)) return true;
+    } catch (...) {
+    }
+  }
+  return false;
 }
 
 void Services::handle(const ServiceCmd& c) {
@@ -387,6 +682,8 @@ void Services::handle(const ServiceCmd& c) {
       MatchInfo m{};
       std::memcpy(m.roi, m_.roi, sizeof(m.roi));
       m_ = m;
+      prov_ = {};
+      for (GlyphBank& g : glyphs_) g.clear();
       status("cleared");
       break;
     }
@@ -524,6 +821,7 @@ void Services::run() {
     if (overrides_.is_discarded()) overrides_ = nlohmann::json::object();
   }
   Ocr ocr;
+  TextRec rec;
   jpeg_ = std::make_unique<Jpeg>();
   {
     // Round trip a small gradient once, so a broken codec turns the log off
@@ -576,8 +874,9 @@ void Services::run() {
       first.clear();
       for (int mode = 0; mode < 2 && !parsed; ++mode) {
         if (!ocr.read(crop.px.get(), crop.w, crop.h, crop.w * 4, text, mode, &words)) break;
-        parsed = on_read(text.c_str(), words);
         if (mode == 0) first = text;
+        if (pipe_.config().load().bug_paddle) rec.reread(crop.px.get(), crop.w, crop.h, crop.w * 4, words, text);
+        parsed = on_read(text.c_str(), words, crop);
       }
       if (!parsed && !first.empty() && last_unparsed_ != first) {
         last_unparsed_ = first;
@@ -587,9 +886,23 @@ void Services::run() {
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    tick_clock();
+    provider_sync();
     serve_clips();
     resolve_goals();
-    if (m_.event_id && !m_.lineup_ok && now_s() - last_poll_s_ >= 120) fetch_summary(false);
+    // The summary: until the lineups are out, and while the match is on (the
+    // provider's live score, every 30 s in play).
+    if (m_.event_id) {
+      const bool live = prov_.state == 1 || prov_.state == 2;
+      const bool want = !m_.lineup_ok || (live && pipe_.config().load().bug_provider);
+      if (want && now_s() - last_poll_s_ >= (prov_.state == 2 ? 30 : 120)) {
+        fetch_summary(live);
+        // The provider is ahead of the score on show: read now.
+        if (prov_.state == 2 && m_.teams_ok)
+          for (int s = 0; s < 2; ++s)
+            if (prov_.score[s] > m_.team[s].score) pipe_.ocr_again();
+      }
+    }
     if (dirty_) publish();
   }
 }
