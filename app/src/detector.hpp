@@ -44,4 +44,8 @@ std::unique_ptr<Detector> make_stub_detector();
 // with `error` set when ORT is not compiled in or the model cannot be loaded.
 std::unique_ptr<Detector> make_ort_detector(const DetectorPreset& preset, std::string& error);
 
+// ORT models run on the GPU (DirectML) when the build has it and a DX12 GPU is
+// present, else on the CPU. On: CPU only (--cpu). Call before making models.
+void set_inference_cpu_only(bool on) noexcept;
+
 }  // namespace touchfc

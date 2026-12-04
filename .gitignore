@@ -22,3 +22,4 @@ profiles/
 touchfc_train/
 touchfc_models/
 touchfc.log
+third_party/onnxruntime_cpu/

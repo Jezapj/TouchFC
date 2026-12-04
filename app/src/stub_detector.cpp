@@ -58,6 +58,8 @@ std::unique_ptr<Detector> make_stub_detector() {
 }
 
 #if !defined(TOUCHFC_HAS_ORT)
+void set_inference_cpu_only(bool) noexcept {}
+
 std::unique_ptr<Detector> make_ort_detector(const DetectorPreset&, std::string& error) {
   error = "ONNX Runtime not compiled in; set TOUCHFC_ORT_ROOT and rebuild";
   return nullptr;

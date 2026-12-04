@@ -58,7 +58,11 @@ Steps, in PowerShell:
    ```
    powershell -ExecutionPolicy Bypass -File scripts\fetch_ffmpeg.ps1
    ```
-3. Install ONNX Runtime. Download `onnxruntime-win-x64-1.20.1.zip` from https://github.com/microsoft/onnxruntime/releases. Extract it so that `third_party\onnxruntime\include\onnxruntime_cxx_api.h` exists. Without it the app builds with a stub detector that draws fake boxes.
+3. Install ONNX Runtime with DirectML, so the models run on the GPU (any DX12 card: AMD, NVIDIA or Intel). About 10x faster than the CPU: on an RX 5600 XT the detector takes 33 ms a frame against 420 ms on two CPU threads, with the same boxes.
+   ```
+   powershell -ExecutionPolicy Bypass -File scripts\fetch_ort_dml.ps1
+   ```
+   Without a DX12 GPU, or with `--cpu`, the same build runs on the CPU. A CPU-only build also works: extract `onnxruntime-win-x64-1.20.1.zip` from https://github.com/microsoft/onnxruntime/releases so that `third_party\onnxruntime\include\onnxruntime_cxx_api.h` exists. Without either, the app builds with a stub detector that draws fake boxes.
 4. Put the models in `third_party\models\`. Weights are never committed; read each licence first (see `scripts/fetch_models.ps1`).
    - A player and ball detector. The presets in `config/detectors.json` list the expected files: a D-FINE or RF-DETR model fine-tuned on football data (Apache 2.0 code; how to train and export one: `docs/models.md`), or, for testing, a YOLO model (Ultralytics, AGPL-3.0). This script sets up Python with Ultralytics in `touchfc_train\`, downloads or copies a YOLO11n soccer `best.pt`, and exports it to `yolo11n_soccer_960.onnx` and `yolo11n_soccer_1280.onnx`; `-Coco` also makes `yolov8n.onnx`:
      ```

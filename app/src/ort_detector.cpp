@@ -32,15 +32,88 @@
 #  include "touchfc/yolo.hpp"
 
 #  include <onnxruntime_cxx_api.h>
+#  if __has_include(<dml_provider_factory.h>)
+#    include "win_prelude.hpp"
+#    include <dml_provider_factory.h>
+#    include <dxgi.h>
+#    include <wrl/client.h>
+#    define TOUCHFC_HAS_DML 1
+#  endif
 
 #  include <algorithm>
+#  include <atomic>
 #  include <cstring>
 #  include <memory>
 #  include <string>
+#  include <thread>
 #  include <vector>
 
 namespace touchfc {
 namespace {
+
+std::atomic<bool> g_cpu_only{false};
+
+// CPU fallback: half the logical cores less one (T1, T3, present and T7 run
+// too), 2 to 8. 5 on a 6-core / 12-thread CPU, against 2 before.
+int cpu_threads() {
+  const int n = static_cast<int>(std::thread::hardware_concurrency());
+  return std::clamp(n / 2 - 1, 2, 8);
+}
+
+#  if defined(TOUCHFC_HAS_DML)
+// The DXGI adapter with the most dedicated memory: the real GPU, not a
+// software or virtual display adapter (Parsec, Remote Desktop) listed first.
+int best_adapter(std::string& name) {
+  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return -1;
+  int best = -1;
+  SIZE_T best_mem = 0;
+  Microsoft::WRL::ComPtr<IDXGIAdapter1> a;
+  for (UINT i = 0; factory->EnumAdapters1(i, a.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++i) {
+    DXGI_ADAPTER_DESC1 d{};
+    if (FAILED(a->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || d.DedicatedVideoMemory <= best_mem) continue;
+    best = static_cast<int>(i);
+    best_mem = d.DedicatedVideoMemory;
+    name.clear();
+    for (const wchar_t* c = d.Description; *c; ++c) name += *c < 128 ? static_cast<char>(*c) : '?';
+  }
+  return best;
+}
+#  endif
+
+// A session on the GPU through DirectML when there is one, else on the CPU.
+// Same model and float32 maths either way: boxes agree to 0.01 px.
+std::unique_ptr<Ort::Session> open_session(Ort::Env& env, const std::string& path, std::string& device) {
+  const std::wstring wpath(path.begin(), path.end());
+#  if defined(TOUCHFC_HAS_DML)
+  std::string gpu;
+  const int adapter = g_cpu_only.load() ? -1 : best_adapter(gpu);
+  if (adapter >= 0) {
+    try {
+      Ort::SessionOptions opts;
+      opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+      opts.DisableMemPattern();                   // DirectML needs both
+      opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+      Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(opts, adapter));
+      auto s = std::make_unique<Ort::Session>(env, wpath.c_str(), opts);
+      device = "GPU " + gpu;
+      return s;
+    } catch (const Ort::Exception& ex) {
+      log_line(std::string("DirectML unavailable for ") + path + " (" + ex.what() + "); CPU");
+    }
+  }
+#  endif
+  Ort::SessionOptions opts;
+  const int threads = cpu_threads();
+  opts.SetIntraOpNumThreads(threads);
+  opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+  // Two sessions take turns on T2: idle workers must sleep, not spin on the
+  // cores the other session and T1/T3/present need.
+  opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+  auto s = std::make_unique<Ort::Session>(env, wpath.c_str(), opts);
+  device = "CPU x" + std::to_string(threads);
+  return s;
+}
 
 // Head layouts, told apart by the outputs:
 //   Yolo    one [1, 4+nc, anchors] (anchors > channels), NMS after decode
@@ -58,12 +131,7 @@ class OrtDetector final : public Detector {
   bool prepare(std::string& error) override {
     try {
       env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "touchfc");
-      Ort::SessionOptions opts;
-      opts.SetIntraOpNumThreads(2);
-      opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-      // Convert UTF-8 to wide for Windows session constructor.
-      std::wstring wpath(preset_.file.begin(), preset_.file.end());
-      session_ = std::make_unique<Ort::Session>(*env_, wpath.c_str(), opts);
+      session_ = open_session(*env_, preset_.file, device_);
       Ort::AllocatorWithDefaultOptions alloc;
       for (std::size_t i = 0; i < session_->GetInputCount() && i < 2; ++i) {
         auto info = session_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
@@ -99,7 +167,10 @@ class OrtDetector final : public Detector {
       }
       map_n_ = build_class_map(preset_, map_classes, class_map_);
       static constexpr const char* kHead[] = {"yolo", "detr joint", "detr split", "detr sparse"};
-      log_line("ORT ready: " + preset_.file + " input=" + std::to_string(side_) + " head=" +
+      label_ = preset_.name + " (" + device_ + ")";
+      // The first run builds the GPU graph (a second or so): do it now, not on a live frame.
+      run_tensor();
+      log_line("ORT ready: " + preset_.file + " on " + device_ + " input=" + std::to_string(side_) + " head=" +
                kHead[static_cast<int>(head_)] + " queries=" + std::to_string(num_queries_) +
                " classes=" + std::to_string(num_classes_) + (preset_.stretch ? " stretch" : "") +
                (preset_.imagenet ? " imagenet" : ""));
@@ -123,16 +194,7 @@ class OrtDetector final : public Detector {
       bgra_letterbox_to_chw(slot.bgra.get(), slot.meta.width, slot.meta.height, slot.stride,
                             input_tensor_.data(), lb);
       if (preset_.imagenet) normalize_imagenet_chw(input_tensor_.data(), side_);
-      Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-      const int64_t in_shape[4] = {1, 3, side_, side_};
-      const int64_t size_shape[2] = {1, 2};
-      Ort::Value ins[2] = {
-          Ort::Value::CreateTensor<float>(mem, input_tensor_.data(), input_tensor_.size(), in_shape, 4),
-          Ort::Value::CreateTensor<std::int64_t>(mem, sizes_, 2, size_shape, 2)};
-      const char* in_names[2] = {input_name_.c_str(), size_name_.c_str()};
-      const std::size_t n_in = size_name_.empty() ? 1 : 2;
-      const char* out_names[3] = {out_names_[0].c_str(), out_names_[1].c_str(), out_names_[2].c_str()};
-      auto outputs = session_->Run(Ort::RunOptions{nullptr}, in_names, ins, n_in, out_names, n_out_);
+      auto outputs = run_tensor();
       if (outputs.size() != n_out_) {
         slot.det_count = 0;
         return;
@@ -180,10 +242,23 @@ class OrtDetector final : public Detector {
     }
   }
 
-  const char* label() const noexcept override { return preset_.name.c_str(); }
+  const char* label() const noexcept override { return label_.c_str(); }
 
  private:
   const std::int8_t* map() const noexcept { return map_n_ ? class_map_ : nullptr; }
+
+  std::vector<Ort::Value> run_tensor() {
+    Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    const int64_t in_shape[4] = {1, 3, side_, side_};
+    const int64_t size_shape[2] = {1, 2};
+    Ort::Value ins[2] = {
+        Ort::Value::CreateTensor<float>(mem, input_tensor_.data(), input_tensor_.size(), in_shape, 4),
+        Ort::Value::CreateTensor<std::int64_t>(mem, sizes_, 2, size_shape, 2)};
+    const char* in_names[2] = {input_name_.c_str(), size_name_.c_str()};
+    const std::size_t n_in = size_name_.empty() ? 1 : 2;
+    const char* out_names[3] = {out_names_[0].c_str(), out_names_[1].c_str(), out_names_[2].c_str()};
+    return session_->Run(Ort::RunOptions{nullptr}, in_names, ins, n_in, out_names, n_out_);
+  }
 
   // Output order for Run: Yolo / Joint [out], Split [boxes, scores], Sparse
   // [boxes, scores, labels].
@@ -260,6 +335,8 @@ class OrtDetector final : public Detector {
   }
 
   DetectorPreset preset_;
+  std::string device_;
+  std::string label_;
   float score_min_ = 0.25f;
   float nms_iou_ = 0.45f;
   std::unique_ptr<Ort::Env> env_;
@@ -287,11 +364,8 @@ class OrtPitch final : public PitchModel {
   bool prepare(std::string& error) override {
     try {
       env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "touchfc-pitch");
-      Ort::SessionOptions opts;
-      opts.SetIntraOpNumThreads(2);
-      opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-      std::wstring wpath(model_path_.begin(), model_path_.end());
-      session_ = std::make_unique<Ort::Session>(*env_, wpath.c_str(), opts);
+      std::string device;
+      session_ = open_session(*env_, model_path_, device);
       Ort::AllocatorWithDefaultOptions alloc;
       input_name_ = session_->GetInputNameAllocated(0, alloc).get();
       output_name_ = session_->GetOutputNameAllocated(0, alloc).get();
@@ -313,7 +387,8 @@ class OrtPitch final : public PitchModel {
         error = "pitch model has more than 32 keypoints";
         return false;
       }
-      log_line("pitch model ready: " + model_path_ + " keypoints=" + std::to_string(num_keypoints_));
+      run_tensor();  // warm-up, as for the detector
+      log_line("pitch model ready: " + model_path_ + " on " + device + " keypoints=" + std::to_string(num_keypoints_));
       return true;
     } catch (const Ort::Exception& ex) {
       error = ex.what();
@@ -328,13 +403,7 @@ class OrtPitch final : public PitchModel {
       const LetterboxParams lb = make_letterbox(slot.meta.width, slot.meta.height, side_);
       bgra_letterbox_to_chw(slot.bgra.get(), slot.meta.width, slot.meta.height, slot.stride,
                             input_tensor_.data(), lb);
-      Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-      const int64_t in_shape[4] = {1, 3, side_, side_};
-      Ort::Value in = Ort::Value::CreateTensor<float>(mem, input_tensor_.data(), input_tensor_.size(),
-                                                      in_shape, 4);
-      const char* in_names[] = {input_name_.c_str()};
-      const char* out_names[] = {output_name_.c_str()};
-      auto outputs = session_->Run(Ort::RunOptions{nullptr}, in_names, &in, 1, out_names, 1);
+      auto outputs = run_tensor();
       if (outputs.empty() || !outputs[0].IsTensor()) return;
       PitchKeypoint found[32];
       const std::uint32_t n = decode_pitch_pose(outputs[0].GetTensorData<float>(), num_keypoints_,
@@ -357,6 +426,15 @@ class OrtPitch final : public PitchModel {
   }
 
  private:
+  std::vector<Ort::Value> run_tensor() {
+    Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    const int64_t in_shape[4] = {1, 3, side_, side_};
+    Ort::Value in = Ort::Value::CreateTensor<float>(mem, input_tensor_.data(), input_tensor_.size(), in_shape, 4);
+    const char* in_names[] = {input_name_.c_str()};
+    const char* out_names[] = {output_name_.c_str()};
+    return session_->Run(Ort::RunOptions{nullptr}, in_names, &in, 1, out_names, 1);
+  }
+
   std::string model_path_;
   std::unique_ptr<Ort::Env> env_;
   std::unique_ptr<Ort::Session> session_;
@@ -370,6 +448,8 @@ class OrtPitch final : public PitchModel {
 };
 
 }  // namespace
+
+void set_inference_cpu_only(bool on) noexcept { g_cpu_only.store(on); }
 
 std::unique_ptr<Detector> make_ort_detector(const DetectorPreset& preset, std::string& error) {
   auto d = std::make_unique<OrtDetector>(preset);

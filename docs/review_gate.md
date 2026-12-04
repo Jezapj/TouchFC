@@ -80,7 +80,7 @@ Second-pass read of the primitives and the pipeline against Part A, done after t
 | Portable letterbox + CHW float32 | [`core/include/touchfc/preprocess.hpp`](../core/include/touchfc/preprocess.hpp) | Scalar reference, AVX2 fast path, runtime dispatcher. BGRA source, RGB plane order, 114/255 padding, nearest-neighbour. |
 | YOLOv8 decode | [`core/include/touchfc/yolo.hpp`](../core/include/touchfc/yolo.hpp) | `[1, 4+nc, A]` channel-major, undoes letterbox, sorts by score. |
 | Greedy NMS | [`core/include/touchfc/nms.hpp`](../core/include/touchfc/nms.hpp) | Per-class, in place, O(n^2). Fine at a few hundred boxes. Hungarian stays cut. |
-| Detector interface | [`app/src/detector.hpp`](../app/src/detector.hpp) | `StubDetector` always available. `OrtDetector` compiles when `third_party/onnxruntime/include/onnxruntime_cxx_api.h` exists. |
+| Detector interface | [`app/src/detector.hpp`](../app/src/detector.hpp) | `StubDetector` always available. `OrtDetector` compiles when `third_party/onnxruntime/include/onnxruntime_cxx_api.h` exists; with `dml_provider_factory.h` too (`scripts/fetch_ort_dml.ps1`) detector and pitch model run on the GPU with the most VRAM through DirectML, CPU fallback or `--cpu`. 2026-12-04, RX 5600 XT: replay inference p50 37 ms / p99 77 ms (was ~420 ms detector alone on 2 CPU threads); CPU and GPU boxes agree to 0.01 px. |
 | Pipeline wiring | T2 calls `Detector::run` on each slot; T3 clears dets when `show_boxes` is 0; present reads `slot.dets[0..det_count]` and draws per-class colours. |
 | Benchmark | [`docs/bench/README.md`](bench/README.md) | AVX2 1.7x scalar on 1280x720 to 640x640. |
 
