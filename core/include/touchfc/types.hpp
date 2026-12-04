@@ -228,7 +228,7 @@ struct Config {
   std::uint8_t bug_paddle = 1;       // PaddleOCR re-reads each word when its model is present
   std::uint8_t bug_provider = 1;     // the provider's live or final score steers the score vote
   std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
-  std::uint8_t pad[1]{};             // explicit, so profiles round-trip byte for byte
+  std::uint8_t replay_fps = 50;      // mini replay thumbnails a second (kReplayFpsMin..kReplayFpsMax)
 };
 
 // Config.layers: overlay pieces the user can switch off.

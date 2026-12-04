@@ -1,0 +1,9 @@
+team,metric,vision,provider
+BRE,passes,408,431
+BRE,pass_pct,60.0,78.9
+BRE,possession_pct,42.4,50.0
+BRE,shots,3,13
+ARS,passes,467,442
+ARS,pass_pct,68.1,82.1
+ARS,possession_pct,57.6,50.0
+ARS,shots,6,17

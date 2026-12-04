@@ -46,6 +46,7 @@ struct OcrCrop {
   int x0 = 0, y0 = 0;    // crop origin in the frame
   std::int64_t t_ns = 0;  // video time of the frame (pts in a replay, capture clock live)
   std::int32_t roi[4]{};
+  std::int32_t bug_roi[4]{};  // detected or manual scorebug box in frame coords (w 0 if unknown)
   std::unique_ptr<std::uint8_t[]> px{new std::uint8_t[kMaxW * kMaxH * 4]};
 };
 
@@ -270,7 +271,7 @@ class Pipeline {
   std::int32_t clock_ref_ms_ = -1;  // last scorebug clock and the play clock when it changed
   float clock_ref_t_ = 0.f;
   TimeNs ocr_fast_until_ = 0;       // after a shot or a goal: read the scorebug every 2 s
-  float last_thumb_t_ = -1e9f;
+  ThumbPacer thumb_pacer_{};
   TimeNs budget_t_ = 0;
   std::uint64_t budget_frames_ = 0;
   std::uint64_t budget_late_ = 0;

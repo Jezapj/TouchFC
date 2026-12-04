@@ -1681,36 +1681,56 @@ TEST_CASE("thumbnail box filter averages each box") {
   REQUIRE(top[3] == 255);
 }
 
-TEST_CASE("thumb ring keeps the last 150 frames and a clip copies its window") {
+TEST_CASE("thumb ring keeps the last kThumbRing frames and a clip copies its window") {
   auto ring = std::make_unique<ThumbRing>();
   ring->allocate();
-  for (int k = 0; k < 200; ++k) {
+  const int total = kThumbRing + 50;
+  const int dead_k = total - 80;
+  const float last_t = 0.04f * static_cast<float>(total - 1);
+  for (int k = 0; k < total; ++k) {
     ThumbMeta m;
     m.t_s = 0.04f * k;
-    m.dead = k == 120 ? 1 : 0;
+    m.dead = k == dead_k ? 1 : 0;
     std::uint8_t* px = ring->begin_write(m);
-    px[0] = static_cast<std::uint8_t>(k);
+    px[0] = static_cast<std::uint8_t>(k & 0xff);
     ring->end_write();
   }
   ThumbMeta m;
   REQUIRE_FALSE(ring->read(10, m, nullptr));  // overwritten
-  REQUIRE(ring->read(199, m, nullptr));
-  REQUIRE(std::fabs(m.t_s - 7.96f) < 1e-3f);
+  REQUIRE(ring->read(static_cast<std::uint64_t>(total - 1), m, nullptr));
+  REQUIRE(std::fabs(m.t_s - last_t) < 1e-3f);
   auto clip = std::make_unique<ClipBuffer>();
   clip->allocate();
   ClipReq r;
-  r.t_s = 6.f;  // window 2.0 .. 7.5
+  r.t_s = last_t - 2.f;  // window t - 4 .. t + 1.5, dead frame (last - 3.16 s) before it
   bool dead_before = false;
   const int n = copy_clip(*ring, r, *clip, dead_before);
   REQUIRE(n >= 136);
   REQUIRE(n <= 139);
-  REQUIRE(clip->meta[0].t_s >= 2.f - 1e-3f);
-  REQUIRE(clip->meta[n - 1].t_s <= 7.5f + 1e-3f);
-  REQUIRE(clip->frame(0)[0] == static_cast<std::uint8_t>(clip->meta[0].t_s / 0.04f + 0.5f));
-  REQUIRE(dead_before);  // frame 120 (4.8 s) was dead, before the event
-  r.t_s = 4.0f;  // the dead frame (4.8 s) is now after the event
+  REQUIRE(clip->meta[0].t_s >= r.t_s - kClipBeforeS - 1e-3f);
+  REQUIRE(clip->meta[n - 1].t_s <= r.t_s + kClipAfterS + 1e-3f);
+  REQUIRE(clip->frame(0)[0] == static_cast<std::uint8_t>(static_cast<int>(clip->meta[0].t_s / 0.04f + 0.5f) & 0xff));
+  REQUIRE(dead_before);
+  r.t_s = 0.04f * static_cast<float>(dead_k) - 1.f;  // the dead frame is now after the event
   copy_clip(*ring, r, *clip, dead_before);
   REQUIRE_FALSE(dead_before);
+}
+
+TEST_CASE("thumb pacer keeps about fps frames a second from any source rate") {
+  auto count = [](float src_fps, int fps) {
+    ThumbPacer p;
+    int n = 0;
+    for (int k = 0; k < static_cast<int>(src_fps * 10.f); ++k) n += p.take(static_cast<float>(k) / src_fps, fps) ? 1 : 0;
+    return n / 10.f;
+  };
+  REQUIRE(std::fabs(count(60.f, 50) - 50.f) < 1.f);
+  REQUIRE(std::fabs(count(50.f, 50) - 50.f) < 1.f);  // every frame at the source rate
+  REQUIRE(std::fabs(count(60.f, 25) - 25.f) < 1.f);
+  REQUIRE(std::fabs(count(25.f, 50) - 25.f) < 1.f);  // capped by the source
+  REQUIRE(std::fabs(count(60.f, 200) - 50.f) < 1.f);  // clamped to kReplayFpsMax
+  ThumbPacer p;
+  REQUIRE(p.take(100.f, 25));
+  REQUIRE(p.take(5.f, 25));  // clock went back
 }
 
 TEST_CASE("panel flip: moves after react time, holds, then goes home") {
@@ -1840,10 +1860,11 @@ TEST_CASE("events: a back-pass toward the team's own goal is never a shot") {
 }
 
 TEST_CASE("config: no implicit padding after the M18 fields") {
-  REQUIRE(offsetof(Config, pad) + sizeof(Config::pad) == sizeof(Config));
+  REQUIRE(offsetof(Config, replay_fps) + sizeof(Config::replay_fps) == sizeof(Config));
   const Config d{};
   REQUIRE((d.layers & kLayerHeat) != 0);
   REQUIRE(d.replay_log_n == 8);
+  REQUIRE(d.replay_fps == 50);
 }
 
 TEST_CASE("match flow: momentum bins, smoothing, goals and team swap") {
@@ -2430,6 +2451,43 @@ TEST_CASE("scorebug: crests read as digits give way to the score on show") {
   REQUIRE((r.home_score == 2 && r.away_score == 1));
   // No score on show: crests are not passed over.
   REQUIRE_FALSE(parse_scorebug("ARS 6 2 1 6 CHE", r, "ARS", "CHE"));
+}
+
+TEST_CASE("scorebug: broadcast layouts and glued PaddleOCR tokens") {
+  ScorebugRead r;
+  // Horizontal bar with glued score: "00:34 RMA0-0 GIR"
+  REQUIRE(parse_scorebug("00:34 RMA0-0 GIR", r));
+  REQUIRE((std::string(r.home) == "RMA" && std::string(r.away) == "GIR"));
+  REQUIRE((r.home_score == 0 && r.away_score == 0 && r.clock_ms == 34000));
+
+  // Premier League style with central crest skipped -> leading-zero "01" or "O1"
+  REQUIRE(parse_scorebug("MUN 01 MCI 90:00", r));
+  REQUIRE((std::string(r.home) == "MUN" && std::string(r.away) == "MCI"));
+  REQUIRE((r.home_score == 0 && r.away_score == 1 && r.clock_ms == 90 * 60000));
+  REQUIRE(parse_scorebug("MUN O1 mCI", r));
+  REQUIRE((std::string(r.home) == "MUN" && std::string(r.away) == "MCI"));
+  REQUIRE((r.home_score == 0 && r.away_score == 1));
+
+  // Stacked LaLiga style: "val 0 90:00 BAR5" (mixed/lower case with hints)
+  REQUIRE(parse_scorebug("val 0 90:00 BAR5", r, "VAL", "BAR"));
+  REQUIRE((std::string(r.home) == "VAL" && std::string(r.away) == "BAR"));
+  REQUIRE((r.home_score == 0 && r.away_score == 5 && r.clock_ms == 90 * 60000));
+
+  // Compact green-pill style: "LIV2-1TOT"
+  REQUIRE(parse_scorebug("LIV2-1TOT", r));
+  REQUIRE((std::string(r.home) == "LIV" && std::string(r.away) == "TOT"));
+  REQUIRE((r.home_score == 2 && r.away_score == 1));
+
+  // Word-box variants with leading-zero "01" and "O1"
+  std::vector<BugWord> w;
+  bug_row(w, 0, 0, {"NFO", "01", "CHE", "95:08"});
+  REQUIRE(parse_scorebug_words(w.data(), static_cast<int>(w.size()), r, "NFO", "CHE"));
+  REQUIRE((r.home_score == 0 && r.away_score == 1 && r.clock_ms == (95 * 60 + 8) * 1000));
+
+  w.clear();
+  bug_row(w, 0, 0, {"NFO", "O1", "CHE"});
+  REQUIRE(parse_scorebug_words(w.data(), static_cast<int>(w.size()), r, "NFO", "CHE"));
+  REQUIRE((r.home_score == 0 && r.away_score == 1));
 }
 
 namespace {

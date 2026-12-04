@@ -54,13 +54,18 @@ bool Ocr::read(const std::uint8_t* bgra, int w, int h, int stride, std::string& 
   if (big * k > max_dim) return false;
   const int ow = w * k, oh = h * k;
   try {
-    // Grey range of the crop, for the stretch.
+    auto chan_val = [mode](int b, int g, int r) noexcept -> int {
+      if (mode == 2) return std::min({b, g, r});
+      if (mode == 3) return 255 - std::max({b, g, r});
+      return (b + 2 * g + r) >> 2;
+    };
+    // Channel range of the crop, for the stretch.
     int lo = 255, hi = 0;
-    if (mode == 1) {
+    if (mode >= 1 && mode <= 3) {
       for (int y = 0; y < h; ++y) {
         const std::uint8_t* p = bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
         for (int x = 0; x < w; ++x, p += 4) {
-          const int l = (p[0] + 2 * p[1] + p[2]) >> 2;
+          const int l = chan_val(p[0], p[1], p[2]);
           lo = l < lo ? l : lo;
           hi = l > hi ? l : hi;
         }
@@ -89,8 +94,8 @@ bool Ocr::read(const std::uint8_t* bgra, int w, int h, int stride, std::string& 
           const int bot = r1[x0 * 4 + q] * (256 - wx) + r1[x1 * 4 + q] * wx;
           c[q] = (top * (256 - wy) + bot * wy) >> 16;
         }
-        if (mode == 1) {
-          const int l = std::clamp(((c[0] + 2 * c[1] + c[2]) / 4 - lo) * 255 / (hi - lo), 0, 255);
+        if (mode >= 1 && mode <= 3) {
+          const int l = std::clamp((chan_val(c[0], c[1], c[2]) - lo) * 255 / (hi - lo), 0, 255);
           c[0] = c[1] = c[2] = l;
         }
         row[x * 4] = static_cast<std::uint8_t>(c[0]);

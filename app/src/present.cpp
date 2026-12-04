@@ -590,8 +590,8 @@ void App::remember(const FrameSlot& slot) {
       const std::uint8_t t = slot.det_team[i];
       mm_x_[mm_n_] = slot.pitch_x[i];
       mm_y_[mm_n_] = slot.pitch_y[i];
-      mm_col_[mm_n_] = t == 1 ? IM_COL32(40, 140, 255, 255)
-                       : t == 2 ? IM_COL32(255, 70, 70, 255)
+      mm_col_[mm_n_] = t == 1 ? kit_color(0)
+                       : t == 2 ? kit_color(1)
                        : slot.dets[i].class_id == 1 ? IM_COL32(255, 220, 32, 255)
                                                     : IM_COL32(0, 220, 220, 255);
       ++mm_n_;
@@ -785,7 +785,7 @@ void App::draw_view() {
     for (std::uint32_t i = 0; i < shown; ++i) {
       const Detection& d = last_dets_[i];
       const bool teamed = last_team_[i] == 1 || last_team_[i] == 2;
-      const ImU32 col = teamed ? (last_team_[i] == 1 ? IM_COL32(40, 140, 255, 255) : IM_COL32(255, 70, 70, 255))
+      const ImU32 col = teamed ? kit_color(last_team_[i] - 1)
                                : kClassColor[d.class_id < 4 ? d.class_id : 4];
       const ImVec2 a(ox + d.x * scale, oy + d.y * scale);
       const ImVec2 b(ox + (d.x + d.w) * scale, oy + (d.y + d.h) * scale);
@@ -1112,7 +1112,7 @@ void App::draw_stats_panel() {
     ImGui::TableNextColumn();
     for (int t = 0; t < 2; ++t) {
       ImGui::TableNextColumn();
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(team_color(match_, t)), "%s", code[t]);
+      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kit_color(t)), "%s", code[t]);
     }
     auto row = [&](const char* name, auto fmt) {
       ImGui::TableNextRow();
@@ -1146,7 +1146,7 @@ void App::draw_stats_panel() {
         const float w = 40.f, h = ImGui::GetTextLineHeight();
         auto* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 30));
-        dl->AddRectFilled(p, ImVec2(p.x + w * std::clamp(v / 10.f, 0.f, 1.f), p.y + h), team_color(match_, t));
+        dl->AddRectFilled(p, ImVec2(p.x + w * std::clamp(v / 10.f, 0.f, 1.f), p.y + h), kit_color(t));
         ImGui::Dummy(ImVec2(w, h));
         ImGui::SameLine();
         ImGui::Text("%.1f", static_cast<double>(v));
@@ -1190,7 +1190,7 @@ void App::draw_card() {
   ImGui::Begin("On ball", nullptr, kPanelFlags);
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const float sz = ImGui::GetTextLineHeight();
-  ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + sz, p.y + sz), team_color(match_, t), 2.f);
+  ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + sz, p.y + sz), kit_color(t), 2.f);
   ImGui::Dummy(ImVec2(sz, sz));
   ImGui::SameLine();
   const TrackLabel* lb = label_of(last_poss_track_);
@@ -1298,7 +1298,7 @@ void App::draw_replay() {
     if (apply_homography(inv, c.req.sx, c.req.sy, ax, ay) && apply_homography(inv, c.req.ex, c.req.ey, bx, by)) {
       auto* dl = ImGui::GetWindowDrawList();
       dl->PushClipRect(p, ImVec2(p.x + replay_sz_.x, p.y + replay_sz_.y), true);
-      const ImU32 col = (team_color(match_, c.req.team == 2 ? 1 : 0) & 0x00FFFFFFu) |
+      const ImU32 col = (kit_color(c.req.team == 2 ? 1 : 0) & 0x00FFFFFFu) |
                         (static_cast<ImU32>(alpha * 230.f) << 24);
       const ImVec2 a(p.x + ax * sx, p.y + ay * sy), b(p.x + bx * sx, p.y + by * sy);
       dl->AddLine(a, b, col, 2.5f);
@@ -1812,13 +1812,14 @@ void App::draw_momentum(float w) {
   }
 }
 
-// Each team's last passes as arrows on its own pitch, both attacking left to
-// right: where they start, how far they go and which way.
+// Each team's last passes as arrows on its own pitch, drawn the way the team
+// attacks now (as on the broadcast): where they start, how far and which way.
 void App::draw_passes(float w) {
   const float alpha = ImGui::GetStyle().Alpha;
   ImGui::TextUnformatted("Pass map");
   ImGui::SameLine();
-  ImGui::TextDisabled("vision estimate, both teams attacking left to right");
+  ImGui::TextDisabled("vision estimate, as each team attacks now");
+  const int ad = pipe_ && pipe_->attack_dir.load(std::memory_order_relaxed) < 0 ? -1 : 1;
   auto* dl = ImGui::GetWindowDrawList();
   const ImU32 col_ok = IM_COL32(255, 165, 30, 255), col_bad = IM_COL32(150, 110, 240, 255);
   const float s = ImGui::GetTextLineHeight();
@@ -1831,11 +1832,15 @@ void App::draw_passes(float w) {
     dl->AddRectFilled(ImVec2(q.x, q.y + 0.2f * s), ImVec2(q.x + 0.6f * s, q.y + 0.8f * s), with_alpha(kit_color(t), alpha), 2.f);
     ImGui::Dummy(ImVec2(0.6f * s, s));
     ImGui::SameLine(0.f, 4.f);
-    ImGui::TextUnformatted(code(t));
+    // Marks are stored attacking +x; turn the pitch half a turn when the team attacks left.
+    const float dir = static_cast<float>(t == 0 ? ad : -ad);
+    ImGui::Text("%s  attacking %s", code(t), dir > 0.f ? "right >" : "< left");
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::Dummy(ImVec2(pw, ph));
     dl->AddRectFilled(p, ImVec2(p.x + pw, p.y + ph), with_alpha(IM_COL32(28, 32, 38, 235), alpha), 4.f);
-    auto M = [&](float X, float Y) { return ImVec2(p.x + (X + 52.5f) / 105.f * pw, p.y + (34.f - Y) / 68.f * ph); };
+    auto M = [&](float X, float Y) {
+      return ImVec2(p.x + (dir * X + 52.5f) / 105.f * pw, p.y + (34.f - dir * Y) / 68.f * ph);
+    };
     draw_pitch_lines(
         dl,
         [&](float X, float Y, ImVec2& out) {
@@ -2057,6 +2062,14 @@ void App::draw_replays_tab(Config& cfg) {
     ++cfg.version;
     pipe_->config().store(cfg);
   }
+  int fps = cfg.replay_fps;
+  ImGui::SetNextItemWidth(160.f * dpi_);
+  if (ImGui::SliderInt("frames a second", &fps, kReplayFpsMin, kReplayFpsMax)) {
+    cfg.replay_fps = static_cast<std::uint8_t>(fps);
+    ++cfg.version;
+    pipe_->config().store(cfg);
+  }
+  ImGui::SetItemTooltip("More frames: smoother replays, a little more work per frame. New clips use it.");
   if (!cfg.mini_replay) ImGui::TextColored(ImVec4(1.f, 0.6f, 0.2f, 1.f), "Mini replay is off, so nothing is being saved.");
   else if (pipe_->replay_over_budget.load(std::memory_order_relaxed))
     ImGui::TextColored(ImVec4(1.f, 0.6f, 0.2f, 1.f), "Paused: the PC is over its frame budget.");
@@ -2973,11 +2986,11 @@ void App::draw_live_card() {
           ImGui::SameLine();
           ImGui::TextUnformatted(name);
         };
-        chip(IM_COL32(40, 140, 255, 255), na);
+        chip(kit_color(0), na);
         ImGui::SameLine();
         ImGui::TextDisabled(" vs ");
         ImGui::SameLine();
-        chip(IM_COL32(255, 70, 70, 255), nb);
+        chip(kit_color(1), nb);
       }
       static constexpr const char* kSource[] = {"Finding the two kits (needs a few seconds of wide play)",
                                                 "Kits found from the shirts", "Kits from the match data",

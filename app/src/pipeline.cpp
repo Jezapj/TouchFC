@@ -766,7 +766,7 @@ void Pipeline::auto_attack_dir(const FrameSlot& slot, const Config& cfg) {
                       : "attack direction: team A attacks left (player positions)");
 }
 
-// M15: a thumbnail per presented frame (every second one above 30 fps) into
+// M15: thumbnails of presented frames, replay_fps a second, into
 // the ring. Runs on the present thread, the ring's only writer, so T1 to T3 do
 // not pay for it. Pauses the mini replay for the next 10 s window when more
 // than replay_budget_pct of frames were late or dropped (0: never).
@@ -788,9 +788,8 @@ void Pipeline::write_thumb(const FrameSlot& slot) {
     budget_late_ = late;
   }
   if (!cfg.mini_replay || replay_over_budget.load(std::memory_order_relaxed) || !thumb_scaler_.ready() ||
-      !thumb_ring_.allocated() || slot.play_t_s - last_thumb_t_ < 0.038f)
+      !thumb_ring_.allocated() || !thumb_pacer_.take(slot.play_t_s, cfg.replay_fps))
     return;
-  last_thumb_t_ = slot.play_t_s;
   ThumbMeta m;
   m.t_s = slot.play_t_s;
   m.src_w = static_cast<std::uint16_t>(slot.meta.width);
@@ -1293,7 +1292,10 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
     c.x0 = x0;
     c.y0 = y0;
     c.t_ns = vt;
-    for (int k = 0; k < 4; ++k) c.roi[k] = roi[k];
+    for (int k = 0; k < 4; ++k) {
+      c.roi[k] = roi[k];
+      c.bug_roi[k] = slot.bug_roi[k];
+    }
     for (int y = 0; y < c.h; ++y)
       std::memcpy(c.px.get() + static_cast<std::size_t>(y) * static_cast<std::size_t>(c.w) * 4,
                   slot.bgra.get() + static_cast<std::size_t>(y0 + y) * slot.stride + static_cast<std::size_t>(x0) * 4,

@@ -5,6 +5,7 @@
 #include "log.hpp"
 #include "ocr_win.hpp"
 #include "pipeline.hpp"
+#include "text_det.hpp"
 #include "text_rec.hpp"
 
 #include "touchfc/leagues.hpp"
@@ -400,16 +401,27 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
   // The score on show steers past a crest or logo read as a digit.
   const int ch = m_.teams_ok ? m_.team[0].score : -1, ca = m_.teams_ok ? m_.team[1].score : -1;
   ScorebugRead r;
-  if (!parse_scorebug_words(words.data(), static_cast<int>(words.size()), r, hh, ha, ch, ca)) {
-    if (!parse_scorebug(text, r, hh, ha, ch, ca)) return false;
+  auto parse_flat = [&](const char* s, ScorebugRead& dst) {
+    if (!parse_scorebug(s, dst, hh, ha, ch, ca)) return false;
     if (m_.teams_ok) {
-      const bool same = std::strcmp(r.home, hh) == 0 && std::strcmp(r.away, ha) == 0;
-      const bool swapped = std::strcmp(r.home, ha) == 0 && std::strcmp(r.away, hh) == 0;
+      const bool same = std::strcmp(dst.home, hh) == 0 && std::strcmp(dst.away, ha) == 0;
+      const bool swapped = std::strcmp(dst.home, ha) == 0 && std::strcmp(dst.away, hh) == 0;
       if (!same && !swapped) return false;
       if (swapped) {
-        std::swap(r.home, r.away);
-        std::swap(r.home_score, r.away_score);
+        std::swap(dst.home, dst.away);
+        std::swap(dst.home_score, dst.away_score);
       }
+    }
+    return true;
+  };
+  if (!parse_scorebug_words(words.data(), static_cast<int>(words.size()), r, hh, ha, ch, ca)) {
+    if (!parse_flat(text, r)) return false;
+  } else if (r.home_score < 0 || r.away_score < 0) {
+    ScorebugRead alt;
+    if (parse_flat(text, alt)) {
+      if (r.home_score < 0) r.home_score = alt.home_score;
+      if (r.away_score < 0) r.away_score = alt.away_score;
+      if (r.clock_ms < 0) r.clock_ms = alt.clock_ms;
     }
   }
   const Config cfg = pipe_.config().load();
@@ -713,7 +725,7 @@ std::vector<LogEntry> Services::replay_log() {
   return out;
 }
 
-// M18: keep the clip as JPEGs (about 4 MB, against 73 MB raw), newest last.
+// M18: keep the clip as JPEGs (about 8 MB at 50 fps, against 145 MB raw), newest last.
 void Services::save_clip(const ClipBuffer& clip, int keep) {
   if (!jpeg_ || !jpeg_->ready() || clip.n < 4) return;
   LogClip lc;
@@ -821,6 +833,7 @@ void Services::run() {
     if (overrides_.is_discarded()) overrides_ = nlohmann::json::object();
   }
   Ocr ocr;
+  TextDet det;
   TextRec rec;
   jpeg_ = std::make_unique<Jpeg>();
   {
@@ -852,8 +865,9 @@ void Services::run() {
   status(ocr.ready() ? "scorebug OCR ready" : "no OCR engine for the user's languages");
   load_teams();
   publish();
-  std::string text, first;
-  std::vector<BugWord> words;
+  std::string text, first, rec_text, row_text;
+  std::vector<BugWord> words, rec_words;
+  const std::vector<BugWord> no_words;
   while (!stop_.load()) {
     std::vector<ServiceCmd> cmds;
     {
@@ -869,14 +883,45 @@ void Services::run() {
         std::memcpy(m_.roi, crop.roi, sizeof(m_.roi));
         dirty_ = true;
       }
-      // Colour first; failing that, grey with the contrast stretched.
+      const bool paddle = pipe_.config().load().bug_paddle != 0;
       bool parsed = false;
       first.clear();
-      for (int mode = 0; mode < 2 && !parsed; ++mode) {
-        if (!ocr.read(crop.px.get(), crop.w, crop.h, crop.w * 4, text, mode, &words)) break;
-        if (mode == 0) first = text;
-        if (pipe_.config().load().bug_paddle) rec.reread(crop.px.get(), crop.w, crop.h, crop.w * 4, words, text);
+      // 1) Neural text detector + PaddleOCR recognition when ppocr_det.onnx is present.
+      if (paddle && det.ready() && rec.ready() &&
+          det.detect(crop.px.get(), crop.w, crop.h, crop.w * 4, words)) {
+        rec.reread(crop.px.get(), crop.w, crop.h, crop.w * 4, words, text, 0.55f);
+        first = text;
         parsed = on_read(text.c_str(), words, crop);
+      }
+      // 2) Windows OCR across colour, luma, min(RGB) (white on coloured pills),
+      //    and inverted max(RGB) (dark on bright pills), with PaddleOCR re-read
+      //    and anchor-guided row/gap score recovery.
+      for (int mode = 0; mode < 4 && !parsed; ++mode) {
+        if (!ocr.read(crop.px.get(), crop.w, crop.h, crop.w * 4, text, mode, &words)) {
+          if (mode == 0 && !ocr.ready()) break;
+          continue;
+        }
+        if (paddle) rec.reread(crop.px.get(), crop.w, crop.h, crop.w * 4, words, text);
+        if (first.empty() && !text.empty()) first = text;
+        parsed = on_read(text.c_str(), words, crop);
+        if (!parsed && paddle && rec.ready() && !words.empty() &&
+            rec.recover_words(crop.px.get(), crop.w, crop.h, crop.w * 4, words, rec_words, rec_text, row_text)) {
+          parsed = on_read(rec_text.c_str(), rec_words, crop);
+          if (!parsed && !row_text.empty()) {
+            if (mode == 0) first = row_text;
+            parsed = on_read(row_text.c_str(), no_words, crop);
+          }
+        }
+      }
+      // 3) Tight ROI horizontal band slicing via PaddleOCR directly when anchors missed.
+      if (!parsed && paddle && rec.ready() && crop.bug_roi[2] > 0 && crop.bug_roi[3] > 0) {
+        const int local_roi[4] = {crop.bug_roi[0] - crop.x0, crop.bug_roi[1] - crop.y0, crop.bug_roi[2],
+                                  crop.bug_roi[3]};
+        if (rec.read_roi_bands(crop.px.get(), crop.w, crop.h, crop.w * 4, local_roi, rec_words, rec_text, row_text)) {
+          parsed = on_read(rec_text.c_str(), rec_words, crop);
+          if (!parsed && !row_text.empty()) parsed = on_read(row_text.c_str(), no_words, crop);
+          if (!parsed && first.empty()) first = !row_text.empty() ? row_text : rec_text;
+        }
       }
       if (!parsed && !first.empty() && last_unparsed_ != first) {
         last_unparsed_ = first;

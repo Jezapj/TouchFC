@@ -28,6 +28,7 @@ inline bool alnum(char c) noexcept { return upper(c) || is_lower(c) || digit(c);
 inline int lone_digit(char c) noexcept {
   return c == 'O' || c == 'o' || c == 'Q' || c == 'D' ? 0 : c == 'I' || c == 'l' || c == 'i' ? 1 : -1;
 }
+inline char to_upper(char c) noexcept { return is_lower(c) ? static_cast<char>(c - 32) : c; }
 // The same length as the hint, at most one letter different (3+ letters).
 inline bool code_near(const char* code, const char* hint) noexcept {
   if (!hint || !hint[0]) return false;
@@ -78,11 +79,13 @@ inline bool parse_scorebug(const char* text, ScorebugRead& out, const char* hint
   };
   Tok t[48];
   int n = 0;
+  const bool hinted = hint_home && hint_away && hint_home[0] && hint_away[0];
   const int len = static_cast<int>(std::strlen(text));
   for (int i = 0; i < len && n < 48;) {
     const char c = text[i];
     const bool alone = (i == 0 || !detail::alnum(text[i - 1])) && (i + 1 >= len || !detail::alnum(text[i + 1]));
-    if (alone && detail::lone_digit(c) >= 0) {
+    const bool adj_digit = (i > 0 && detail::digit(text[i - 1])) || (i + 1 < len && detail::digit(text[i + 1]));
+    if ((alone || adj_digit) && detail::lone_digit(c) >= 0) {
       t[n++] = {1, i, i + 1, detail::lone_digit(c)};
       ++i;
     } else if (detail::digit(c)) {
@@ -96,6 +99,13 @@ inline bool parse_scorebug(const char* text, ScorebugRead& out, const char* hint
         i = j + 3;
         continue;
       }
+      if (j - i == 2 && text[i] == '0' && n < 47) {
+        // "01": leading-zero two-digit number is two scores read without space.
+        t[n++] = {1, i, i + 1, 0};
+        t[n++] = {1, i + 1, j, text[i + 1] - '0'};
+        i = j;
+        continue;
+      }
       if (j - i == 3 && n < 47) {
         // "261": two scores with the logo between them read as a digit.
         t[n++] = {1, i, i + 1, text[i] - '0'};
@@ -105,34 +115,53 @@ inline bool parse_scorebug(const char* text, ScorebugRead& out, const char* hint
       }
       t[n++] = {1, i, j, v};
       i = j;
-    } else if (detail::upper(c)) {
+    } else if (detail::upper(c) || detail::is_lower(c)) {
       int j = i;
-      while (j < len && (detail::upper(text[j]) || detail::digit(text[j]))) ++j;
-      const int w = j - i;
-      bool letters = true;
-      for (int k = i; k < j; ++k) letters = letters && detail::upper(text[k]);
-      if (letters && w >= 2 && w <= 4) t[n++] = {0, i, j, 0};
-      else if (!letters) {
-        // "ARS1" style: split letters and a trailing score.
-        int k = i;
-        while (k < j && detail::upper(text[k])) ++k;
-        if (k - i >= 2 && k - i <= 4 && n < 47) {
+      while (j < len && (detail::upper(text[j]) || detail::is_lower(text[j]) || detail::digit(text[j]))) ++j;
+      int k = i;
+      int ups = 0;
+      while (k < j && (detail::upper(text[k]) || detail::is_lower(text[k]))) {
+        ups += detail::upper(text[k]);
+        ++k;
+      }
+      const int lw = k - i;
+      if (lw >= 2 && lw <= 4) {
+        char cu[6]{};
+        for (int q = 0; q < lw; ++q) cu[q] = detail::to_upper(text[i + q]);
+        const bool mostly_upper = ups == lw || (lw >= 3 && ups >= 2);
+        const bool match_hint = hinted && (detail::code_near(cu, hint_home) || detail::code_near(cu, hint_away));
+        if (mostly_upper || match_hint) {
           t[n++] = {0, i, k, 0};
-          int v = 0;
-          for (int q = k; q < j; ++q) v = v * 10 + (text[q] - '0');
-          t[n++] = {1, k, j, v};
+          if (k < j && n < 48) {
+            // "ARS1" / "BAR5" style: trailing score after team code.
+            if (j - k == 2 && text[k] == '0' && n < 47) {
+              t[n++] = {1, k, k + 1, 0};
+              t[n++] = {1, k + 1, j, text[k + 1] - '0'};
+            } else {
+              int tv = 0;
+              for (int q = k; q < j && q - k < 4; ++q) tv = tv * 10 + (text[q] - '0');
+              t[n++] = {1, k, j, tv};
+            }
+          }
+          i = j;
+          continue;
         }
+      }
+      // Single lone_digit letter followed by digits ("O1"): parse letter as digit, leave digits for next step.
+      if (lw == 1 && k < j && detail::lone_digit(text[i]) >= 0) {
+        t[n++] = {1, i, i + 1, detail::lone_digit(text[i])};
+        i = k;
+        continue;
       }
       i = j;
     } else {
       ++i;
     }
   }
-  const bool hinted = hint_home && hint_away && hint_home[0] && hint_away[0];
   // Copies the code; true when it is (nearly) one of the known teams'.
   auto name = [&](const Tok& tk, char* dst) {
     std::memset(dst, 0, 6);
-    std::memcpy(dst, text + tk.a, static_cast<std::size_t>(tk.b - tk.a));
+    for (int q = 0; q < tk.b - tk.a && q < 5; ++q) dst[q] = detail::to_upper(text[tk.a + q]);
     if (!hinted) return false;
     const char* h = detail::code_fits(dst, hint_home)   ? hint_home
                     : detail::code_fits(dst, hint_away) ? hint_away
@@ -281,7 +310,8 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
     for (int i = 0; i < len;) {
       const char c = s[i];
       const bool alone = (i == 0 || !detail::alnum(s[i - 1])) && (i + 1 >= len || !detail::alnum(s[i + 1]));
-      if (alone && detail::lone_digit(c) >= 0) {
+      const bool adj_digit = (i > 0 && detail::digit(s[i - 1])) || (i + 1 < len && detail::digit(s[i + 1]));
+      if ((alone || adj_digit) && detail::lone_digit(c) >= 0) {
         push(false, i, i + 1, detail::lone_digit(c));
         ++i;
       } else if (detail::digit(c)) {
@@ -296,7 +326,11 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
         }
         // Added time ("+3") and long numbers are never a score.
         const bool added = i > 0 && s[i - 1] == '+';
-        if (!added && j - i == 3) {
+        if (!added && j - i == 2 && s[i] == '0') {
+          // "01": leading-zero two-digit number is two scores read without space.
+          push(false, i, i + 1, 0);
+          push(false, i + 1, j, s[i + 1] - '0');
+        } else if (!added && j - i == 3) {
           // "261": two scores with the logo between them read as a digit.
           push(false, i, i + 1, s[i] - '0');
           push(false, j - 1, j, s[j - 1] - '0');
@@ -308,12 +342,17 @@ inline bool parse_scorebug_words(const BugWord* words, int nw, ScorebugRead& out
         int j = i;
         while (j < len && (detail::upper(s[j]) || detail::is_lower(s[j]))) ++j;
         bool caps = true;
-        for (int k = i; k < j; ++k) caps = caps && detail::upper(s[k]);
+        int ups = 0;
+        for (int k = i; k < j; ++k) {
+          caps = caps && detail::upper(s[k]);
+          ups += detail::upper(s[k]);
+        }
         char cu[6]{};
         if (j - i >= 2 && j - i <= 4)
           for (int k = i; k < j; ++k) cu[k - i] = up(s[k]);
+        const bool mostly_caps = caps || (j - i >= 3 && ups >= 2);
         // Lower case only for a known code ("Ars"); words are not codes.
-        if (cu[0] && (caps || (hinted && (detail::code_near(cu, hint_home) || detail::code_near(cu, hint_away))))) {
+        if (cu[0] && (mostly_caps || (hinted && (detail::code_near(cu, hint_home) || detail::code_near(cu, hint_away))))) {
           push(true, i, j, 0);
         } else if (!caps) {
           // Capitals with stray lower case at the ends ("kCHE", "CHEk"): a

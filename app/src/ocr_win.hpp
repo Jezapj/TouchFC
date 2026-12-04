@@ -17,8 +17,9 @@ class Ocr {
   ~Ocr();
   bool ready() const noexcept;
   // Words in reading order (rows top to bottom, each left to right), joined
-  // by spaces. mode 0: colour; 1: grey with the contrast stretched. False when
-  // the engine is missing or the read fails. words: each word with its box.
+  // by spaces. mode 0: colour; 1: luma stretched; 2: min(B,G,R) stretched
+  // (white text on coloured pills); 3: inverted max(B,G,R) stretched (dark
+  // text on bright/neon pills). False when the engine is missing or fails.
   bool read(const std::uint8_t* bgra, int w, int h, int stride, std::string& text, int mode = 0,
             std::vector<BugWord>* words = nullptr);
 

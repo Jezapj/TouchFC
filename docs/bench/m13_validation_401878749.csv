@@ -1,0 +1,9 @@
+team,metric,vision,provider
+TOT,passes,114,552
+TOT,pass_pct,61.4,87.9
+TOT,possession_pct,50.6,56.6
+TOT,shots,0,12
+FUL,passes,106,426
+FUL,pass_pct,60.4,84.5
+FUL,possession_pct,49.4,43.4
+FUL,shots,1,9

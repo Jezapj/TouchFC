@@ -20,8 +20,11 @@ namespace touchfc {
 inline constexpr int kThumbW = 480;
 inline constexpr int kThumbH = 270;
 inline constexpr std::size_t kThumbBytes = static_cast<std::size_t>(kThumbW) * kThumbH * 4;
-inline constexpr int kThumbRing = 150;  // 6 s at 25 fps
-inline constexpr int kClipFrames = 140;  // 5.5 s at 25 fps
+// Config.replay_fps picks the rate up to this; buffers are sized for it.
+inline constexpr int kReplayFpsMin = 10;
+inline constexpr int kReplayFpsMax = 50;
+inline constexpr int kThumbRing = 6 * kReplayFpsMax;              // 6 s at the top rate
+inline constexpr int kClipFrames = 11 * kReplayFpsMax / 2 + 5;    // 5.5 s at the top rate
 
 // Box filter BGRA -> 480x270 BGRA. Rows of a box are summed into 16-bit lanes
 // (AVX2), then each output pixel sums its columns as four packed 16-bit lanes
@@ -84,6 +87,20 @@ class ThumbScaler {
   std::uint16_t y0_[kThumbH + 1]{};
   std::uint32_t recip_[257]{};
   alignas(32) std::uint16_t acc_[kMaxW * 4]{};
+};
+
+// Which presented frames become thumbnails: about fps a second on average,
+// whatever the source rate (60 in, 50 out keeps 5 of 6). A frame up to a
+// quarter period early still counts, so a source at the target rate keeps all.
+struct ThumbPacer {
+  float next_t = -1e9f;
+  bool take(float t, int fps) noexcept {
+    const float period = 1.f / static_cast<float>(std::clamp(fps, kReplayFpsMin, kReplayFpsMax));
+    if (t < next_t - 1.f) next_t = t;  // the clock went back: start again
+    if (t < next_t - 0.25f * period) return false;
+    next_t = std::max(next_t + period, t + 0.5f * period);  // no burst after a gap
+    return true;
+  }
 };
 
 // Per-frame data kept beside a thumbnail.
