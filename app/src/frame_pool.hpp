@@ -55,6 +55,7 @@ struct FrameSlot {
   TeamStats team_stats{};          // vision estimate, M13
   float holder_rating = 0.f;       // TFC rating contributions of poss_track
   float play_t_s = 0.f;            // play clock, event time
+  float vid_t_s = 0.f;             // video clock (T1): capture live, pts in a replay; mini replay times
   float poss_spell_s = 0.f;        // poss_track's time on the ball this spell
   std::uint16_t holder_passes = 0;
   std::uint16_t holder_passes_ok = 0;

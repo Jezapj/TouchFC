@@ -806,8 +806,8 @@ void Services::serve_clips() {
       continue;
     }
     bool dead_before = false;
-    const int n = copy_clip(ring, r, *dst, dead_before);
-    // Playback is by timestamp, so a low present rate is fine; only a window
+    const int n = copy_clip(ring, pipe_.key_ring(), r, *dst, dead_before);
+    // Playback is by timestamp, so a low capture rate is fine; only a window
     // the ring barely covers (gap, pause, startup) is skipped.
     const float span = n > 1 ? dst->meta[n - 1].t_s - dst->meta[0].t_s : 0.f;
     if ((dead_before && r.kind != 2) || n < 4 || span < 2.5f) {

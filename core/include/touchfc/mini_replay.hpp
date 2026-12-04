@@ -15,8 +15,10 @@
 
 namespace touchfc {
 
-// M15 mini replay: thumbnails after T3 into a ring, clips copied out by T7,
-// played by present. Everything is allocated before Pipeline::start.
+// M15 mini replay: thumbnails of every captured frame (T1, before inference
+// drops any) into a ring; pitch and dead ball per processed frame (T3) into a
+// key ring; clips copied out by T7, played by present. Times are on the video
+// clock (capture live, pts in a replay). Allocated before Pipeline::start.
 inline constexpr int kThumbW = 480;
 inline constexpr int kThumbH = 270;
 inline constexpr std::size_t kThumbBytes = static_cast<std::size_t>(kThumbW) * kThumbH * 4;
@@ -89,7 +91,7 @@ class ThumbScaler {
   alignas(32) std::uint16_t acc_[kMaxW * 4]{};
 };
 
-// Which presented frames become thumbnails: about fps a second on average,
+// Which captured frames become thumbnails: about fps a second on average,
 // whatever the source rate (60 in, 50 out keeps 5 of 6). A frame up to a
 // quarter period early still counts, so a source at the target rate keeps all.
 struct ThumbPacer {
@@ -105,7 +107,7 @@ struct ThumbPacer {
 
 // Per-frame data kept beside a thumbnail.
 struct ThumbMeta {
-  float t_s = 0.f;          // play clock (event time)
+  float t_s = 0.f;          // video clock
   float h[9]{};             // image -> pitch, valid when pitch_valid
   std::uint16_t src_w = 0, src_h = 0;
   std::uint8_t pitch_valid = 0;
@@ -163,9 +165,45 @@ class ThumbRing {
   std::atomic<float> last_t_{-1e9f};
 };
 
+// T3 -> T7: pitch and dead ball of each processed frame (ThumbMeta without
+// pixels). Inference may run far below the capture rate, so each thumbnail
+// borrows these from the nearest processed frame. Same sequence scheme as
+// ThumbRing; 512 entries cover 10 s at 50 processed frames a second.
+inline constexpr int kKeyRing = 512;
+inline constexpr float kKeyMaxGapS = 0.6f;  // a thumbnail further than this from any key has no pitch
+
+class KeyRing {
+ public:
+  void write(const ThumbMeta& m) noexcept {
+    const int i = static_cast<int>(head_ % kKeyRing);
+    seq_[i].store(seq_[i].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    meta_[i] = m;
+    seq_[i].store(seq_[i].load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    ++head_;
+    written_.store(head_, std::memory_order_release);
+  }
+  std::uint64_t written() const noexcept { return written_.load(std::memory_order_acquire); }
+  bool read(std::uint64_t n, ThumbMeta& m) const noexcept {
+    const int i = static_cast<int>(n % kKeyRing);
+    const std::uint32_t s0 = seq_[i].load(std::memory_order_acquire);
+    if (s0 & 1u) return false;
+    std::memcpy(&m, &meta_[i], sizeof(m));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (seq_[i].load(std::memory_order_relaxed) != s0) return false;
+    return s0 / 2u == static_cast<std::uint32_t>(n / kKeyRing) + 1u;
+  }
+
+ private:
+  ThumbMeta meta_[kKeyRing]{};
+  std::atomic<std::uint32_t> seq_[kKeyRing]{};
+  std::uint64_t head_ = 0;
+  std::atomic<std::uint64_t> written_{0};
+};
+
 // A key pass or shot, T3 -> T7.
 struct ClipReq {
-  float t_s = 0.f;  // event time on the play clock
+  float t_s = 0.f;  // event time on the video clock
   float sx = 0.f, sy = 0.f, ex = 0.f, ey = 0.f;
   std::uint8_t kind = 0;  // 0 pass, 1 shot, 2 manual test
   std::uint8_t team = 0;
@@ -191,22 +229,53 @@ struct ClipBuffer {
 inline constexpr float kClipBeforeS = 4.f;
 inline constexpr float kClipAfterS = 1.5f;
 
-// T7: copy the ring range [t - 4 s, t + 1.5 s] into the clip. Returns frames
-// copied; frames the writer reached during the copy are dropped. dead_before
-// is set when a pre-event frame was a dead ball (a cut or a broadcast replay).
-inline int copy_clip(const ThumbRing& ring, const ClipReq& req, ClipBuffer& clip, bool& dead_before) noexcept {
+// T7: copy the ring range [t - 4 s, t + 1.5 s] into the clip, each frame
+// with the pitch of the nearest key. Returns frames copied; frames the writer
+// reached during the copy are dropped. dead_before is set when a key before
+// the event was a dead ball (a cut or a broadcast replay).
+inline int copy_clip(const ThumbRing& ring, const KeyRing& keys, const ClipReq& req, ClipBuffer& clip,
+                     bool& dead_before) noexcept {
   dead_before = false;
   clip.n = 0;
   clip.req = req;
+  const float t0 = req.t_s - kClipBeforeS, t1 = req.t_s + kClipAfterS;
   const std::uint64_t w = ring.written();
   const std::uint64_t first = w > static_cast<std::uint64_t>(kThumbRing) ? w - kThumbRing : 0;
-  const float t0 = req.t_s - kClipBeforeS, t1 = req.t_s + kClipAfterS;
   ThumbMeta m;
   for (std::uint64_t k = first; k < w && clip.n < kClipFrames; ++k) {
     if (!ring.read(k, m, nullptr) || m.t_s < t0 || m.t_s > t1) continue;
     if (!ring.read(k, clip.meta[clip.n], clip.frame(clip.n))) continue;
-    if (clip.meta[clip.n].dead && clip.meta[clip.n].t_s < req.t_s) dead_before = true;
     ++clip.n;
+  }
+  // Keys in time order; one pass, as the frames are in time order too.
+  const std::uint64_t kw = keys.written();
+  std::uint64_t kn = kw > static_cast<std::uint64_t>(kKeyRing) ? kw - kKeyRing : 0;
+  ThumbMeta prev, next;
+  bool have_prev = false, have_next = false;
+  auto advance = [&] {
+    have_next = false;
+    while (kn < kw && !have_next) have_next = keys.read(kn++, next) && next.t_s >= t0 - kKeyMaxGapS;
+  };
+  advance();
+  for (int i = 0; i < clip.n; ++i) {
+    ThumbMeta& f = clip.meta[i];
+    while (have_next && next.t_s <= f.t_s) {
+      if (next.dead && next.t_s < req.t_s && next.t_s >= t0) dead_before = true;
+      prev = next;
+      have_prev = true;
+      advance();
+    }
+    const float dp = have_prev ? f.t_s - prev.t_s : 1e9f, dn = have_next ? next.t_s - f.t_s : 1e9f;
+    const ThumbMeta* nk = dp <= dn ? (have_prev ? &prev : nullptr) : &next;
+    if (!nk || std::min(dp, dn) > kKeyMaxGapS) continue;
+    std::memcpy(f.h, nk->h, sizeof(f.h));
+    f.pitch_valid = nk->pitch_valid;
+    f.dead = nk->dead;
+  }
+  // Keys after the last frame but before the event (frames lost to the writer).
+  while (have_next && next.t_s < req.t_s) {
+    if (next.dead && next.t_s >= t0) dead_before = true;
+    advance();
   }
   return clip.n;
 }

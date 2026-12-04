@@ -35,7 +35,7 @@ void Pipeline::start(FrameSource& source, HdrSink& sink, Detector& detector, boo
   t1_done_.store(false, std::memory_order_relaxed);
   t2_done_.store(false, std::memory_order_relaxed);
   t3_done_.store(false, std::memory_order_relaxed);
-  // M15 buffers: ~78 MB ring, two ~73 MB clips. Allocated here, before the threads.
+  // M15 buffers: ~155 MB ring, two ~145 MB clips (50 fps). Allocated here, before the threads.
   thumb_ring_.allocate();
   for (auto& c : clips_) c.allocate();
   thumb_scaler_.prepare(static_cast<int>(pool_.width()), static_cast<int>(pool_.height()));
@@ -156,6 +156,7 @@ void Pipeline::run_t1() {
       slot.meta.flags = static_cast<std::uint8_t>(slot.meta.flags | kFlagBlack);
       black_frames.fetch_add(1, std::memory_order_relaxed);
     }
+    write_thumb(slot);
     slot.meta.t_pre_done = now_ns();
     note(0, slot.meta.id, Stage::Preprocess, slot.meta.t_capture, slot.meta.t_pre_done);
 
@@ -766,11 +767,9 @@ void Pipeline::auto_attack_dir(const FrameSlot& slot, const Config& cfg) {
                       : "attack direction: team A attacks left (player positions)");
 }
 
-// M15: thumbnails of presented frames, replay_fps a second, into
-// the ring. Runs on the present thread, the ring's only writer, so T1 to T3 do
-// not pay for it. Pauses the mini replay for the next 10 s window when more
-// than replay_budget_pct of frames were late or dropped (0: never).
-void Pipeline::write_thumb(const FrameSlot& slot) {
+// M15: pauses the mini replay for the next 10 s window when more than
+// replay_budget_pct of presented frames were late or dropped (0: never).
+void Pipeline::check_replay_budget() {
   const Config cfg = config_.load();
   ++frames_;
   const TimeNs now = now_ns();
@@ -787,28 +786,49 @@ void Pipeline::write_thumb(const FrameSlot& slot) {
     budget_frames_ = frames_;
     budget_late_ = late;
   }
+}
+
+// M15 on T1: a thumbnail of every captured frame, replay_fps a second, before
+// the live mailbox drops what inference cannot keep up with. About 0.5 ms;
+// the ring is preallocated. Pitch and dead ball come later, from T3's keys.
+void Pipeline::write_thumb(FrameSlot& slot) {
+  const std::int64_t vt = live_ ? slot.meta.t_capture : slot.meta.pts_ns;
+  if (vid_t0_ < 0) vid_t0_ = vt;
+  slot.vid_t_s = static_cast<float>(vt - vid_t0_) * 1e-9f;
+  const Config cfg = config_.load();
   if (!cfg.mini_replay || replay_over_budget.load(std::memory_order_relaxed) || !thumb_scaler_.ready() ||
-      !thumb_ring_.allocated() || !thumb_pacer_.take(slot.play_t_s, cfg.replay_fps))
+      !thumb_ring_.allocated() || !thumb_pacer_.take(slot.vid_t_s, cfg.replay_fps))
     return;
+  const TimeNs t0 = now_ns();
   ThumbMeta m;
-  m.t_s = slot.play_t_s;
+  m.t_s = slot.vid_t_s;
+  m.src_w = static_cast<std::uint16_t>(slot.meta.width);
+  m.src_h = static_cast<std::uint16_t>(slot.meta.height);
+  thumb_scaler_.run(slot.bgra.get(), slot.stride, thumb_ring_.begin_write(m));
+  thumb_ring_.end_write();
+  const std::int64_t dt = now_ns() - t0;
+  const std::int64_t ema = thumb_ns.load(std::memory_order_relaxed);
+  thumb_ns.store(ema == 0 ? dt : ema + (dt - ema) / 16, std::memory_order_relaxed);
+}
+
+// M15 on T3: this processed frame's pitch and dead ball, for the thumbnails around it.
+void Pipeline::write_key(const FrameSlot& slot, const Config& cfg) noexcept {
+  if (!cfg.mini_replay) return;
+  ThumbMeta m;
+  m.t_s = slot.vid_t_s;
   m.src_w = static_cast<std::uint16_t>(slot.meta.width);
   m.src_h = static_cast<std::uint16_t>(slot.meta.height);
   m.pitch_valid = slot.pitch_valid;
   m.dead = slot.play_dead;
   for (int k = 0; k < 9; ++k) m.h[k] = slot.pitch_h[static_cast<std::size_t>(k)];
-  thumb_scaler_.run(slot.bgra.get(), slot.stride, thumb_ring_.begin_write(m));
-  thumb_ring_.end_write();
-  const std::int64_t dt = now_ns() - now;
-  const std::int64_t ema = thumb_ns.load(std::memory_order_relaxed);
-  thumb_ns.store(ema == 0 ? dt : ema + (dt - ema) / 16, std::memory_order_relaxed);
+  key_ring_.write(m);
 }
 
 void Pipeline::request_clip(float t_s, const Event* e, std::uint8_t kind) noexcept {
   const Config cfg = config_.load();
   if (!cfg.mini_replay || replay_over_budget.load(std::memory_order_relaxed)) return;
   ClipReq r;
-  r.t_s = t_s;
+  r.t_s = t_s - vid_lag_s_;  // the play clock runs inference latency behind the video
   r.kind = kind;
   if (e) {
     r.sx = e->sx;
@@ -1072,6 +1092,7 @@ void Pipeline::update_play(FrameSlot& slot, const Config& cfg) {
   if (t_gate0_ < 0) t_gate0_ = t_gate;
   play_t_s_ = static_cast<float>(t_gate - t_gate0_) * 1e-9f;
   slot.play_t_s = play_t_s_;
+  vid_lag_s_ = play_t_s_ - slot.vid_t_s;
   if (play_.update(t_gate, avail, dead, cfg.dead_enter_ms, cfg.live_enter_ms)) {
     play_dead_ = play_.state() == PlayState::Dead;
     if (poss_t0_ == 0) poss_t0_ = now;
@@ -1400,6 +1421,7 @@ void Pipeline::run_t3() {
     update_play(slot, cfg);
     update_match(slot, cfg);
     assign_teams(slot, cfg);
+    write_key(slot, cfg);
     // M18: momentum and line heights to present, once a second.
     if (flow_dirty_ || play_t_s_ - flow_pub_t_ >= 1.f) {
       flow_.set_bin(flow_bin());

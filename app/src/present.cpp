@@ -643,7 +643,7 @@ void App::remember(const FrameSlot& slot) {
   have_frame_ = true;
   const TimeNs now = now_ns();
   if (pipe_) pipe_->note_present(slot.meta.id, slot.meta.t_capture, now);
-  if (pipe_) pipe_->write_thumb(slot);  // after the latency stamp
+  if (pipe_) pipe_->check_replay_budget();  // after the latency stamp
 }
 
 void App::imgui_begin(Binding& binding) {

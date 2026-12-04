@@ -1684,13 +1684,20 @@ TEST_CASE("thumbnail box filter averages each box") {
 TEST_CASE("thumb ring keeps the last kThumbRing frames and a clip copies its window") {
   auto ring = std::make_unique<ThumbRing>();
   ring->allocate();
+  auto keys = std::make_unique<KeyRing>();
   const int total = kThumbRing + 50;
-  const int dead_k = total - 80;
+  const int dead_k = (total - 80) / 8 * 8;  // on a key
   const float last_t = 0.04f * static_cast<float>(total - 1);
   for (int k = 0; k < total; ++k) {
     ThumbMeta m;
     m.t_s = 0.04f * k;
-    m.dead = k == dead_k ? 1 : 0;
+    if (k % 8 == 0) {  // inference keeps one frame in eight
+      ThumbMeta key = m;
+      key.dead = k == dead_k ? 1 : 0;
+      key.pitch_valid = 1;
+      key.h[0] = static_cast<float>(k);
+      keys->write(key);
+    }
     std::uint8_t* px = ring->begin_write(m);
     px[0] = static_cast<std::uint8_t>(k & 0xff);
     ring->end_write();
@@ -1704,15 +1711,24 @@ TEST_CASE("thumb ring keeps the last kThumbRing frames and a clip copies its win
   ClipReq r;
   r.t_s = last_t - 2.f;  // window t - 4 .. t + 1.5, dead frame (last - 3.16 s) before it
   bool dead_before = false;
-  const int n = copy_clip(*ring, r, *clip, dead_before);
+  const int n = copy_clip(*ring, *keys, r, *clip, dead_before);
   REQUIRE(n >= 136);
   REQUIRE(n <= 139);
   REQUIRE(clip->meta[0].t_s >= r.t_s - kClipBeforeS - 1e-3f);
   REQUIRE(clip->meta[n - 1].t_s <= r.t_s + kClipAfterS + 1e-3f);
   REQUIRE(clip->frame(0)[0] == static_cast<std::uint8_t>(static_cast<int>(clip->meta[0].t_s / 0.04f + 0.5f) & 0xff));
   REQUIRE(dead_before);
+  for (int i = 0; i < n; ++i) {  // every thumbnail has the pitch of the nearest key
+    const int k = static_cast<int>(clip->meta[i].t_s / 0.04f + 0.5f);
+    REQUIRE(clip->meta[i].pitch_valid == 1);
+    REQUIRE(std::abs(clip->meta[i].h[0] - static_cast<float>(k)) <= 4.f);
+  }
   r.t_s = 0.04f * static_cast<float>(dead_k) - 1.f;  // the dead frame is now after the event
-  copy_clip(*ring, r, *clip, dead_before);
+  copy_clip(*ring, *keys, r, *clip, dead_before);
+  REQUIRE_FALSE(dead_before);
+  KeyRing none;  // no keys near: thumbnails still play, without a pitch
+  REQUIRE(copy_clip(*ring, none, r, *clip, dead_before) >= 136);
+  REQUIRE(clip->meta[0].pitch_valid == 0);
   REQUIRE_FALSE(dead_before);
 }
 

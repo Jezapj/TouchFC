@@ -87,6 +87,7 @@ class Pipeline {
   TripleBuffer<MatchInfo>& match_ui() noexcept { return match_ui_; }
   // M15: T3 writes the ring and posts requests; T7 fills clips; present plays.
   const ThumbRing& thumb_ring() const noexcept { return thumb_ring_; }
+  const KeyRing& key_ring() const noexcept { return key_ring_; }
   BlockingSpsc<ClipReq, 8>& clip_requests() noexcept { return clip_req_; }
   ClipBuffer& clip(int i) noexcept { return clips_[i & 1]; }
   // M18: a replay-log clip T7 decoded for the user (allocated on first use).
@@ -95,9 +96,9 @@ class Pipeline {
   TripleBuffer<FlowSnapshot>& flow() noexcept { return flow_buf_; }
   BlockingSpsc<FeedItem, 16>& feed() noexcept { return feed_; }
   std::atomic<std::uint8_t> dir_by_user{0};  // attack direction picked in the menu
-  std::atomic<std::int64_t> thumb_ns{0};          // EMA of the thumbnail cost on T3
+  std::atomic<std::int64_t> thumb_ns{0};          // EMA of the thumbnail cost on T1
   std::atomic<bool> replay_over_budget{false};    // set once; the mini replay stays off
-  void write_thumb(const FrameSlot& slot);         // present thread only
+  void check_replay_budget();                      // present thread, once per presented frame
   // After join(): the final vision stats.
   const TeamStats& team_stats() const noexcept { return events_.team_stats(); }
 
@@ -254,6 +255,11 @@ class Pipeline {
   std::int64_t poss_t0_ = 0;
   ThumbScaler thumb_scaler_{};
   ThumbRing thumb_ring_{};
+  KeyRing key_ring_{};
+  void write_thumb(FrameSlot& slot);  // T1
+  void write_key(const FrameSlot& slot, const Config& cfg) noexcept;  // T3
+  std::int64_t vid_t0_ = -1;  // T1: video clock origin
+  float vid_lag_s_ = 0.f;     // T3: play clock minus video clock of the frame in hand
   ClipBuffer clips_[2]{};
   ClipBuffer log_clip_{};
   BlockingSpsc<ClipReq, 8> clip_req_{};

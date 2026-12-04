@@ -391,12 +391,18 @@ static void BM_ClipCopy(benchmark::State& state) {
     std::memset(ring->begin_write(m), k, kThumbBytes);
     ring->end_write();
   }
+  auto keys = std::make_unique<KeyRing>();
+  for (int k = 0; k < kThumbRing; k += 8) {
+    ThumbMeta m;
+    m.t_s = 0.04f * k;
+    keys->write(m);
+  }
   auto clip = std::make_unique<ClipBuffer>();
   clip->allocate();
   ClipReq r;
   r.t_s = 0.04f * (kThumbRing - 1) - kClipAfterS;
   bool dead = false;
-  for (auto _ : state) benchmark::DoNotOptimize(copy_clip(*ring, r, *clip, dead));
+  for (auto _ : state) benchmark::DoNotOptimize(copy_clip(*ring, *keys, r, *clip, dead));
 }
 BENCHMARK(BM_ClipCopy)->Unit(benchmark::kMillisecond)->MinTime(0.3);
 
