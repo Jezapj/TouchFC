@@ -1583,15 +1583,17 @@ TEST_CASE("events: completed pass, interception, out of play, shot and key pass"
   s.fly(20.f, 10.f, 40.f, 5.f, 15.f);
   for (int k = 0; k < 10; ++k) s.frame(40.f, 5.f, 9, 1);
   REQUIRE(s.d.team_stats().key_passes[0] == 1);
+  // Until a shot, the key pass's xG (valued where it was received) counts.
+  REQUIRE(s.d.last_key_xg() > 0.3f);
+  REQUIRE(std::fabs(s.d.team_stats().xg[0] - s.d.last_key_xg()) < 1e-5f);
   s.fly(40.f, 5.f, 52.f, 0.5f, 20.f);
   for (int k = 0; k < 3; ++k) s.frame(52.f, 0.5f, 1, 2);  // the keeper gathers it
   REQUIRE(s.d.team_stats().shots[0] == 1);
   REQUIRE(s.log[s.n - 1].type == EventType::Shot);
   REQUIRE(s.d.team_stats().key_passes[0] == 1);  // that pass is not counted twice
-  // The team's xG is the key pass (valued where it was received) plus the shot.
-  REQUIRE(s.d.last_key_xg() > 0.3f);
+  // The shot carries the chance: the key pass's xG comes off.
   REQUIRE(s.d.last_shot_xg() > s.d.last_key_xg());
-  REQUIRE(std::fabs(s.d.team_stats().xg[0] - s.d.last_key_xg() - s.d.last_shot_xg()) < 1e-5f);
+  REQUIRE(std::fabs(s.d.team_stats().xg[0] - s.d.last_shot_xg()) < 1e-5f);
   const float before = s.d.track(9)->rating;
   s.d.goal(s.t + 2.f, s.p);
   REQUIRE(s.d.track(9)->rating > before + 0.9f);
@@ -1603,6 +1605,46 @@ TEST_CASE("events: completed pass, interception, out of play, shot and key pass"
   s.fly(0.f, 0.f, 3.f, 0.f, 10.f);
   for (int k = 0; k < 5; ++k) s.frame(3.f, 0.f, 9, 1);
   REQUIRE(s.d.team_stats().passes[0] == passes);
+}
+
+TEST_CASE("events: key passes have a cooldown, and keep their xG only with no shot") {
+  Sim s;
+  // Team A works it into the box, then two quick passes inside it.
+  for (int k = 0; k < 10; ++k) s.frame(20.f, 10.f, 7, 1);
+  s.fly(20.f, 10.f, 40.f, 5.f, 15.f);
+  for (int k = 0; k < 5; ++k) s.frame(40.f, 5.f, 9, 1);
+  REQUIRE(s.d.team_stats().key_passes[0] == 1);
+  const float kp = s.d.team_stats().xg[0];
+  REQUIRE(kp > 0.f);
+  s.fly(40.f, 5.f, 45.f, -5.f, 15.f);
+  for (int k = 0; k < 5; ++k) s.frame(45.f, -5.f, 11, 1);  // within 1.5 s: not another
+  REQUIRE(s.d.team_stats().key_passes[0] == 1);
+  REQUIRE(s.d.team_stats().xg[0] == kp);
+  // Team B wins it: the move ended with no shot, so the key pass xG stays.
+  s.fly(45.f, -5.f, 38.f, -12.f, 15.f);
+  for (int k = 0; k < 5; ++k) s.frame(38.f, -12.f, 21, 2);
+  REQUIRE(s.d.team_stats().xg[0] == kp);
+  REQUIRE(s.d.team_stats().shots[0] == 0);
+
+  // Past the cooldown, a new key pass then a shot: only the shot's xG is added.
+  for (int k = 0; k < 40; ++k) s.frame(20.f, 10.f, 7, 1);
+  s.fly(20.f, 10.f, 40.f, 5.f, 15.f);
+  for (int k = 0; k < 5; ++k) s.frame(40.f, 5.f, 9, 1);
+  REQUIRE(s.d.team_stats().key_passes[0] == 2);
+  s.fly(40.f, 5.f, 52.f, 0.5f, 20.f);
+  for (int k = 0; k < 3; ++k) s.frame(52.f, 0.5f, 1, 2);
+  REQUIRE(s.d.team_stats().shots[0] == 1);
+  REQUIRE(std::fabs(s.d.team_stats().xg[0] - kp - s.d.last_shot_xg()) < 1e-5f);
+
+  // Cooldown 0: the second pass in the box counts too.
+  Sim z;
+  z.p.key_pass_cooldown_s = 0.f;
+  for (int k = 0; k < 10; ++k) z.frame(20.f, 10.f, 7, 1);
+  z.fly(20.f, 10.f, 40.f, 5.f, 15.f);
+  for (int k = 0; k < 5; ++k) z.frame(40.f, 5.f, 9, 1);
+  z.fly(40.f, 5.f, 45.f, -5.f, 15.f);
+  for (int k = 0; k < 5; ++k) z.frame(45.f, -5.f, 11, 1);
+  REQUIRE(z.d.team_stats().key_passes[0] == 2);
 }
 
 TEST_CASE("events: pass and shot when the flight is not detected") {
@@ -1876,7 +1918,8 @@ TEST_CASE("events: a back-pass toward the team's own goal is never a shot") {
 }
 
 TEST_CASE("config: no implicit padding after the M18 fields") {
-  REQUIRE(offsetof(Config, replay_fps) + sizeof(Config::replay_fps) == sizeof(Config));
+  REQUIRE(offsetof(Config, pad_end) + sizeof(Config::pad_end) == sizeof(Config));
+  REQUIRE(offsetof(Config, bug_cards) == offsetof(Config, replay_fps) + 1);
   const Config d{};
   REQUIRE((d.layers & kLayerHeat) != 0);
   REQUIRE(d.replay_log_n == 8);
@@ -2866,4 +2909,114 @@ TEST_CASE("CTC greedy decode") {
   ctc_greedy(blank.data(), 3, C, dict, out, conf);
   REQUIRE(out.empty());
   REQUIRE(conf == 0.f);
+}
+
+namespace {
+// A grey 400x60 bug at (20, 10) in a 640x120 BGRA frame.
+struct BugFrame {
+  static constexpr int W = 640, H = 120;
+  std::vector<std::uint8_t> px = std::vector<std::uint8_t>(static_cast<std::size_t>(W) * H * 4, 0);
+  BugFrame() { rect(20, 10, 400, 60, 60, 60, 60); }
+  void rect(int x, int y, int w, int h, int b, int g, int r) {
+    for (int j = y; j < y + h; ++j)
+      for (int i = x; i < x + w; ++i) {
+        std::uint8_t* p = &px[(static_cast<std::size_t>(j) * W + i) * 4];
+        p[0] = static_cast<std::uint8_t>(b);
+        p[1] = static_cast<std::uint8_t>(g);
+        p[2] = static_cast<std::uint8_t>(r);
+        p[3] = 255;
+      }
+  }
+};
+}  // namespace
+
+TEST_CASE("CardWatch: a new card icon that stays counts for the nearer side; the baseline never does") {
+  const std::int16_t roi[4] = {20, 10, 400, 60};
+  const std::int16_t box[2][4] = {{150, 20, 20, 30}, {260, 20, 20, 30}};
+  CardWatch w;
+  w.set(roi, box);
+  BugFrame f;
+  f.rect(30, 15, 40, 50, 30, 30, 220);  // a red crest from the start: baseline (and too wide)
+  f.rect(380, 25, 9, 14, 30, 30, 230);  // a red card shape from the start: baseline
+  const std::int64_t ms = 1000000;
+  std::int64_t t = 0;
+  auto run = [&](int ms_total) {
+    bool up = false;
+    for (int k = 0; k < ms_total / 100; ++k, t += 100 * ms)
+      up |= w.frame(f.px.data(), BugFrame::W, BugFrame::H, BugFrame::W * 4, t, 2000 * ms);
+    return up;
+  };
+  REQUIRE_FALSE(run(4000));
+  REQUIRE(w.count(0, kCardRed) + w.count(1, kCardRed) == 0);
+  // A red card appears beside the away score and stays.
+  f.rect(290, 25, 9, 14, 30, 30, 230);
+  REQUIRE_FALSE(run(1000));  // not yet held long enough
+  REQUIRE(run(1500));
+  REQUIRE(w.count(1, kCardRed) == 1);
+  REQUIRE(w.count(0, kCardRed) == 0);
+  // A yellow one flashes up by the home score for half a second: nothing.
+  f.rect(120, 25, 9, 14, 30, 220, 240);
+  run(500);
+  f.rect(120, 25, 9, 14, 60, 60, 60);
+  run(3000);
+  REQUIRE(w.count(0, kCardYellow) == 0);
+  // The bug hides (a replay): the count stays.
+  f.rect(20, 10, 400, 60, 0, 0, 0);
+  run(2000);
+  REQUIRE(w.count(1, kCardRed) == 1);
+  // A new bug box starts again.
+  const std::int16_t roi2[4] = {20, 10, 380, 60};
+  w.set(roi2, box);
+  REQUIRE(w.count(1, kCardRed) == 0);
+}
+
+TEST_CASE("CardWatch: pixel classes") {
+  const std::uint8_t red[4] = {30, 30, 220, 255}, yel[4] = {30, 210, 240, 255}, skin[4] = {120, 150, 210, 255},
+                     orange[4] = {20, 120, 240, 255};
+  REQUIRE(CardWatch::pixel_class(red) == kCardRed);
+  REQUIRE(CardWatch::pixel_class(yel) == kCardYellow);
+  REQUIRE(CardWatch::pixel_class(skin) == 0);
+  REQUIRE(CardWatch::pixel_class(orange) == kCardRed);  // a deep orange reads red; only a card shape counts
+}
+
+TEST_CASE("espn: cards and substitutions from keyEvents") {
+  MatchInfo m;
+  m.team[0].provider_id = 337;
+  m.team[1].provider_id = 360;
+  const std::string text = R"({"keyEvents":[
+    {"id":"3","type":{"type":"substitution"},"clock":{"value":2700.0},"team":{"id":"360"},
+     "participants":[{"athlete":{"displayName":"Luke Shaw"}},{"athlete":{"displayName":"Lisandro Martinez"}}]},
+    {"id":"1","type":{"type":"yellow-card"},"clock":{"value":2057.0},"team":{"id":"360"},
+     "participants":[{"athlete":{"displayName":"Lisandro Martinez"}}]},
+    {"id":"2","type":{"type":"red-card"},"clock":{"value":4000.0},"team":{"id":"337"},
+     "participants":[{"athlete":{"displayName":"Kevin Schade"}}]},
+    {"id":"4","type":{"type":"goal"},"clock":{"value":100.0},"team":{"id":"337"}}]})";
+  const espn::Bookings b = espn::parse_bookings(text, m);
+  REQUIRE(b.cards.size() == 2);
+  REQUIRE(b.cards[0].color == kCardYellow);
+  REQUIRE(b.cards[0].side == 1);
+  REQUIRE(b.cards[0].minute == 35);
+  REQUIRE(std::string(b.cards[0].name) == "Lisandro Martinez");
+  REQUIRE(b.cards[1].color == kCardRed);
+  REQUIRE(b.cards[1].side == 0);
+  REQUIRE(b.cards[1].id == 2);
+  REQUIRE(b.subs.size() == 1);
+  REQUIRE(std::string(b.subs[0].on) == "Luke Shaw");
+  REQUIRE(std::string(b.subs[0].off) == "Lisandro Martinez");
+  REQUIRE(b.subs[0].minute == 46);
+  REQUIRE(b.subs[0].source == kSrcProvider);
+  m.card_n = 0;
+  for (const CardInfo& c : b.cards) m.cards[m.card_n++] = c;
+  REQUIRE(m.cards_of(1, kCardYellow) == 1);
+  REQUIRE(m.cards_of(0, kCardRed) == 1);
+  REQUIRE(m.cards_of(0, kCardYellow) == 0);
+}
+
+TEST_CASE("HalfTime: the user's pick holds") {
+  HalfTime h;
+  h.force(true);
+  REQUIRE(h.second_half());
+  REQUIRE_FALSE(h.step(10.f, false, 50 * 60000, 300.f));  // already in the second half
+  h.force(false);
+  REQUIRE_FALSE(h.second_half());
 }

@@ -15,7 +15,7 @@ struct PlayerInfo {
   std::uint8_t out = 0;  // injured or suspended
   std::uint8_t subbed = 0;  // 1 off, 2 on (manual substitutions)
   std::uint8_t place = 0;   // provider's formation order, 1 the keeper; 0 unknown
-  std::uint8_t pad = 0;
+  std::uint8_t card = 0;    // CardColor: worst card shown this match
   std::uint16_t apps = 0;  // season, before the match
   std::uint16_t goals = 0;
   std::uint16_t assists = 0;
@@ -70,6 +70,33 @@ struct GoalInfo {
 
 inline constexpr int kGoalsMax = 12;
 
+enum CardColor : std::uint8_t { kCardNone = 0, kCardYellow = 1, kCardRed = 2 };
+// Where a booking or substitution came from.
+enum EventSource : std::uint8_t { kSrcNone = 0, kSrcScorebug = 1, kSrcProvider = 2, kSrcManual = 3 };
+
+// A card. A second yellow is a red. name empty: player not known.
+struct CardInfo {
+  char name[28]{};
+  std::uint32_t id = 0;     // provider play id; manual ones count down from 0xffffffff
+  std::uint8_t side = 0;    // 0 home, 1 away
+  std::uint8_t color = kCardYellow;
+  std::uint8_t minute = 0;  // 0 unknown
+  std::uint8_t source = kSrcNone;
+};
+
+struct SubInfo {
+  char on[28]{};
+  char off[28]{};
+  std::uint32_t id = 0;
+  std::uint8_t side = 0;
+  std::uint8_t minute = 0;
+  std::uint8_t source = kSrcNone;
+  std::uint8_t pad = 0;
+};
+
+inline constexpr int kCardsMax = 24;
+inline constexpr int kSubsMax = 24;
+
 struct MatchInfo {
   std::uint32_t version = 0;
   std::uint32_t event_id = 0;   // provider fixture id, 0 until found
@@ -88,6 +115,19 @@ struct MatchInfo {
   GoalInfo goals[kGoalsMax]{};
   std::int16_t score_box[2][4]{};  // where each score sits on the bug, frame pixels (x, y, w, h); w 0 unknown
   std::uint32_t score_ref_seq = 0;  // bumps when T3 should take a new reference of those pixels (ScoreWatch)
+  // Cards and substitutions in match order (provider and menu; the
+  // scorebug's card icons are counted on T3, Pipeline::bug_cards).
+  std::uint32_t card_n = 0;
+  std::uint32_t sub_n = 0;
+  CardInfo cards[kCardsMax]{};
+  SubInfo subs[kSubsMax]{};
+
+  int cards_of(int side, std::uint8_t color) const noexcept {
+    int n = 0;
+    for (std::uint32_t i = 0; i < card_n && i < static_cast<std::uint32_t>(kCardsMax); ++i)
+      n += cards[i].side == side && cards[i].color == color;
+    return n;
+  }
 };
 
 static_assert(std::is_trivially_copyable_v<MatchInfo>);

@@ -722,6 +722,193 @@ class ScoreWatch {
   std::int64_t last_ask_ = -1;
 };
 
+// Card icons on the scorebug: a small solid red or yellow rectangle, taller
+// than wide, that appears beside a team and stays. The bug is cut into cells
+// about a twentieth of its height; a cell is red or yellow when most of its
+// pixels are. Joined cells shaped like a card are candidates. Whatever is on
+// the bug in its first seconds (a crest, a red kit stripe) is the baseline and
+// never counts. A new candidate seen in most samples over `hold` is a card for
+// the side whose score box (or half of the bug) is nearer. Counts only go up:
+// a bug hidden for a replay keeps them. Fixed storage, no allocation (T3).
+class CardWatch {
+ public:
+  static constexpr int kRows = 20, kMaxRows = 24, kMaxCols = 192, kMaxCands = 16, kMaxBase = 24;
+  static constexpr std::int64_t kBaselineNs = 3000000000LL;
+
+  // A new bug box (frame pixels): baseline and counts start again. Same box:
+  // only the score boxes (which side a card belongs to) change.
+  void set(const std::int16_t roi[4], const std::int16_t box[2][4]) noexcept {
+    bool same = true;
+    for (int k = 0; k < 4; ++k) same = same && roi_[k] == roi[k];
+    for (int s = 0; s < 2; ++s)
+      for (int k = 0; k < 4; ++k) box_[s][k] = box[s][k];
+    if (same) return;
+    for (int k = 0; k < 4; ++k) roi_[k] = roi[k];
+    clear();
+  }
+  void clear() noexcept {
+    t0_ = -1;
+    n_base_ = n_cand_ = 0;
+    for (auto& s : count_)
+      for (int& c : s) c = 0;
+  }
+  // color: 1 yellow, 2 red (CardColor).
+  int count(int side, int color) const noexcept {
+    return side < 0 || side > 1 || color < 1 || color > 2 ? 0 : count_[side][color - 1];
+  }
+
+  // One sample; true when a count went up.
+  bool frame(const std::uint8_t* bgra, int w, int h, int stride, std::int64_t t_ns, std::int64_t hold_ns) noexcept {
+    Blob blobs[kMaxCands];
+    const int nb = find(bgra, w, h, stride, blobs);
+    if (nb < 0) return false;
+    if (t0_ < 0) t0_ = t_ns;
+    if (t_ns - t0_ < kBaselineNs) {
+      for (int i = 0; i < nb && n_base_ < kMaxBase; ++i)
+        if (!near_base(blobs[i])) base_[n_base_++] = blobs[i];
+      return false;
+    }
+    bool hit[kMaxCands]{};
+    for (int i = 0; i < nb; ++i) {
+      if (near_base(blobs[i])) continue;
+      int c = 0;
+      while (c < n_cand_ && !(cand_[c].b.color == blobs[i].color && close(cand_[c].b, blobs[i]))) ++c;
+      if (c == n_cand_) {
+        if (n_cand_ == kMaxCands) continue;
+        cand_[n_cand_++] = {blobs[i], t_ns, 0, 0, false};
+      }
+      hit[c] = true;
+    }
+    bool up = false;
+    for (int c = 0; c < n_cand_;) {
+      Cand& k = cand_[c];
+      ++k.total;
+      if (hit[c]) ++k.seen;
+      if (!k.ok && t_ns - k.first >= hold_ns && k.seen * 5 >= k.total * 4) {
+        k.ok = true;
+        up = true;
+      }
+      // A passing graphic: drop it once it has been missing half the time.
+      if (!k.ok && k.total >= 6 && k.seen * 2 < k.total) {
+        cand_[c] = cand_[--n_cand_];
+        hit[c] = hit[n_cand_];
+        continue;
+      }
+      ++c;
+    }
+    if (!up) return false;
+    int n[2][2]{};
+    for (int c = 0; c < n_cand_; ++c)
+      if (cand_[c].ok) ++n[side_of(cand_[c].b)][cand_[c].b.color - 1];
+    for (int s = 0; s < 2; ++s)
+      for (int k = 0; k < 2; ++k) count_[s][k] = n[s][k] > count_[s][k] ? n[s][k] : count_[s][k];
+    return true;
+  }
+
+  // Pixel classes (BGRA): a card red or a card yellow, not skin.
+  static int pixel_class(const std::uint8_t* p) noexcept {
+    const int b = p[0], g = p[1], r = p[2];
+    if (r >= 150 && r - g >= 90 && r - b >= 70) return 2;
+    if (r >= 180 && g >= 170 && b <= 90 && r - b >= 120 && (r > g ? r - g : g - r) <= 70) return 1;
+    return 0;
+  }
+
+ private:
+  struct Blob {
+    float cx = 0.f, cy = 0.f;  // centre, frame pixels
+    float cell = 1.f;
+    int color = 0;
+  };
+  struct Cand {
+    Blob b;
+    std::int64_t first;
+    int seen, total;
+    bool ok;
+  };
+  static bool close(const Blob& a, const Blob& b) noexcept {
+    const float r = 2.5f * a.cell;
+    return (a.cx - b.cx) * (a.cx - b.cx) + (a.cy - b.cy) * (a.cy - b.cy) <= r * r;
+  }
+  bool near_base(const Blob& b) const noexcept {
+    for (int i = 0; i < n_base_; ++i)
+      if (base_[i].color == b.color && close(base_[i], b)) return true;
+    return false;
+  }
+  int side_of(const Blob& b) const noexcept {
+    if (box_[0][2] > 0 && box_[1][2] > 0) {
+      float d[2];
+      for (int s = 0; s < 2; ++s) {
+        const float dx = b.cx - (box_[s][0] + 0.5f * box_[s][2]), dy = b.cy - (box_[s][1] + 0.5f * box_[s][3]);
+        d[s] = dx * dx + dy * dy;
+      }
+      return d[1] < d[0] ? 1 : 0;
+    }
+    // Wide bugs are side by side (home left); squarer ones stacked (home on top).
+    if (roi_[2] > 2.5f * roi_[3]) return b.cx > roi_[0] + 0.5f * roi_[2] ? 1 : 0;
+    return b.cy > roi_[1] + 0.5f * roi_[3] ? 1 : 0;
+  }
+
+  // Card-shaped blobs in the bug; -1 when the bug is not in the frame.
+  int find(const std::uint8_t* bgra, int w, int h, int stride, Blob* out) const noexcept {
+    const int x0 = roi_[0], y0 = roi_[1], rw = roi_[2], rh = roi_[3];
+    if (rw <= 0 || rh < kRows || x0 < 0 || y0 < 0 || x0 + rw > w || y0 + rh > h) return -1;
+    const int cell = rh / kRows;
+    const int rows = rh / cell < kMaxRows ? rh / cell : kMaxRows;
+    const int cols = rw / cell < kMaxCols ? rw / cell : kMaxCols;
+    const int step = cell >= 4 ? 2 : 1;
+    std::uint8_t cls[kMaxRows * kMaxCols];
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < cols; ++c) {
+        int n = 0, k[3]{};
+        for (int y = y0 + r * cell; y < y0 + (r + 1) * cell; y += step) {
+          const std::uint8_t* p = bgra + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride) +
+                                  static_cast<std::size_t>(x0 + c * cell) * 4;
+          for (int x = 0; x < cell; x += step, p += 4 * step, ++n) ++k[pixel_class(p)];
+        }
+        cls[r * cols + c] = static_cast<std::uint8_t>(k[2] * 10 >= n * 6 ? 2 : k[1] * 10 >= n * 6 ? 1 : 0);
+      }
+    // Flood fill each coloured region; a card is 3+ cells tall, no taller than
+    // 0.8 of the bug, 0.3 to 1.1 as wide as tall, and 70% filled.
+    std::uint16_t stack[kMaxRows * kMaxCols];
+    int nb = 0;
+    for (int i = 0; i < rows * cols; ++i) {
+      if (cls[i] == 0 || cls[i] > 2) continue;
+      const int color = cls[i];
+      int sp = 0, area = 0, r0 = rows, r1 = -1, c0 = cols, c1 = -1;
+      stack[sp++] = static_cast<std::uint16_t>(i);
+      cls[i] = 3;
+      while (sp > 0) {
+        const int j = stack[--sp], r = j / cols, c = j % cols;
+        ++area;
+        r0 = r < r0 ? r : r0, r1 = r > r1 ? r : r1, c0 = c < c0 ? c : c0, c1 = c > c1 ? c : c1;
+        const int nbr[4] = {r > 0 ? j - cols : -1, r + 1 < rows ? j + cols : -1, c > 0 ? j - 1 : -1,
+                            c + 1 < cols ? j + 1 : -1};
+        for (const int q : nbr)
+          if (q >= 0 && cls[q] == color) {
+            cls[q] = 3;
+            stack[sp++] = static_cast<std::uint16_t>(q);
+          }
+      }
+      const int bh = r1 - r0 + 1, bw = c1 - c0 + 1;
+      const bool shape = bh >= 3 && bh * 10 <= rows * 8 && bw * 10 >= bh * 3 && bw * 10 <= bh * 11 &&
+                         area * 10 >= bh * bw * 7;
+      if (!shape || nb == kMaxCands) continue;
+      out[nb++] = {x0 + (0.5f * (c0 + c1) + 0.5f) * cell, y0 + (0.5f * (r0 + r1) + 0.5f) * cell,
+                   static_cast<float>(cell), color};
+    }
+    return nb;
+  }
+
+  std::int16_t roi_[4]{};
+  std::int16_t box_[2][4]{};
+  std::int64_t t0_ = -1;
+  Blob base_[kMaxBase]{};
+  int n_base_ = 0;
+  Cand cand_[kMaxCands]{};
+  int n_cand_ = 0;
+  int count_[2][2]{};  // side, colour - 1
+};
+
 // Confident when the same codes are read N times in a row.
 class ScorebugVote {
  public:

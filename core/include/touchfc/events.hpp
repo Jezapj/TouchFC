@@ -42,6 +42,7 @@ struct EventParams {
   float shot_end_m = 9.f;     // a loose ball this close to the goal line ends a shot
   float shot_blind_m = 22.f;  // release this close, then unseen until a dead ball: a shot (0 off)
   float key_pass_window_s = 5.f;
+  float key_pass_cooldown_s = 1.5f;  // one key pass per team in this long (a run of passes in the box is one)
   int attack_dir = 1;  // team 1 attacks +x when 1; team 2 the other way
   // TFC rating (spec 11.5)
   float rating_pass_k = 3.f;
@@ -64,7 +65,7 @@ struct TeamStats {
   std::uint32_t prog[2]{};        // completed passes 10 m forward, or into the final third
   std::uint32_t recoveries[2]{};  // ball won from the other team (not a shot ending)
   std::uint32_t high_rec[2]{};    // ... in the other team's half
-  float xg[2]{};                  // summed xG of shots and key passes
+  float xg[2]{};                  // summed xG of shots, and of key passes no shot followed
   float xt_gain[2]{};             // xT added by completed passes
   float final_third_s[2]{};       // possession seconds in the attacking third
   void swap() noexcept {
@@ -190,7 +191,8 @@ class EventDetector {
   static constexpr int kTracks = 96;
 
   const TeamStats& team_stats() const noexcept { return stats_; }
-  // xG of the last shot and of the last key pass counted.
+  // xG of the last shot and of the last key pass counted (0 for one counted
+  // with its shot: the shot carries the chance).
   float last_shot_xg() const noexcept { return last_shot_xg_; }
   float last_key_xg() const noexcept { return last_key_xg_; }
   // Teams relabelled A <-> B (auto kits ordered late, or the user's swap).
@@ -203,6 +205,8 @@ class EventDetector {
     flip(rel_team_);
     flip(last_shot_team_);
     std::swap(touch_[0], touch_[1]);
+    std::swap(key_t_[0], key_t_[1]);
+    std::swap(key_open_xg_[0], key_open_xg_[1]);
   }
   const TrackStats* track(std::uint16_t id) const noexcept {
     for (const auto& t : tracks_)
@@ -219,6 +223,7 @@ class EventDetector {
     holder_ = 0;
     free_ = false;
     hist_n_ = 0;
+    key_open_xg_[0] = key_open_xg_[1] = 0.f;  // the move is over: no shot came of it
     return n;
   }
 
@@ -252,6 +257,7 @@ class EventDetector {
     const float x = seen ? k.x : (gx > 0.f ? gx - out_m : gx + out_m), y = seen ? k.y : 0.f;
     const float t = seen ? k.t : tg;
     ++stats_.shots[team_i];
+    shot_takes_key_xg(team_i);
     last_shot_xg_ = kind == kGoalPenalty    ? kPenaltyXg
                     : kind == kGoalFreeKick ? kFreeKickXg
                     : kind == kGoalHeader   ? kHeaderXgMult * shot_xg(x, y, gx, seen ? k.press : 0.f)
@@ -262,7 +268,7 @@ class EventDetector {
       rate(k.track, team, p.rating_shot + p.rating_goal);
     }
     if (last_ok_team_ == team && !last_ok_counted_ && t >= last_ok_t_ && t - last_ok_t_ <= p.key_pass_window_s)
-      count_key_pass(team_i, gx);
+      count_key_pass(team_i, gx, t, p, true);
     Event& e = out[0];
     e = {};
     e.type = EventType::Shot;
@@ -343,6 +349,7 @@ class EventDetector {
           if (moved() >= p.pass_min_dist_m)
             n += emit_pass(f.t_s, same, f.holder, f.team, !same && speed > p.ball_flight_min_mps, out + n, p);
           if (!same && (f.team == 1 || f.team == 2)) {
+            key_open_xg_[2 - f.team] = 0.f;  // the move ended with no shot
             ++stats_.recoveries[f.team - 1];
             if (f.bx * static_cast<float>(dir_of(f.team, p)) > 0.f) ++stats_.high_rec[f.team - 1];
           }
@@ -459,7 +466,7 @@ class EventDetector {
       last_ok_x_ = cur_x_;
       last_ok_y_ = cur_y_;
       last_ok_press_ = recv_press_;
-      if (in_box(cur_x_, cur_y_, dir)) count_key_pass(team_i, dir >= 0 ? 52.5f : -52.5f);
+      if (in_box(cur_x_, cur_y_, dir)) count_key_pass(team_i, dir >= 0 ? 52.5f : -52.5f, t, p, false);
     } else {
       rate(rel_track_, rel_team_, -(p.rating_loss_k * xt_at(rel_x_, rel_y_, dir) + p.rating_loss_base));
     }
@@ -478,11 +485,26 @@ class EventDetector {
   }
 
   // The last completed pass was a key pass: valued where it was received.
-  void count_key_pass(int team_i, float gx) noexcept {
-    ++stats_.key_passes[team_i];
+  // One per team within key_pass_cooldown_s. A pass into the box adds its xG
+  // at once, taken back if the move then ends in a shot (shot_takes_key_xg);
+  // one counted with its shot (with_shot) adds none.
+  void count_key_pass(int team_i, float gx, float t, const EventParams& p, bool with_shot) noexcept {
     last_ok_counted_ = true;
+    if (t - key_t_[team_i] < p.key_pass_cooldown_s) return;
+    key_t_[team_i] = t;
+    ++stats_.key_passes[team_i];
+    if (with_shot) {
+      last_key_xg_ = 0.f;
+      return;
+    }
     last_key_xg_ = key_pass_xg(last_ok_x_, last_ok_y_, gx, last_ok_press_);
     stats_.xg[team_i] += last_key_xg_;
+    key_open_xg_[team_i] += last_key_xg_;
+  }
+  // A shot ends the move: its key passes' xG comes off (the shot has its own).
+  void shot_takes_key_xg(int team_i) noexcept {
+    stats_.xg[team_i] = std::fmax(0.f, stats_.xg[team_i] - key_open_xg_[team_i]);
+    key_open_xg_[team_i] = 0.f;
   }
 
   // Ball heading for a goal mouth (posts at +-3.66 m, 1 m margin), released
@@ -540,6 +562,7 @@ class EventDetector {
     t = shot_t_;
     const float gx = shot_gx_, y_at = shot_y_;
     ++stats_.shots[team_i];
+    shot_takes_key_xg(team_i);
     last_shot_xg_ = shot_xg(rel_x_, rel_y_, gx, rel_press_);
     stats_.xg[team_i] += last_shot_xg_;
     if (TrackStats* ts = slot(rel_track_, rel_team_)) ++ts->shots;
@@ -549,7 +572,7 @@ class EventDetector {
     last_shot_t_ = t;
     // Key pass: a completed pass by the same team within the window.
     if (last_ok_team_ == rel_team_ && t - last_ok_t_ <= p.key_pass_window_s && !last_ok_counted_)
-      count_key_pass(team_i, gx);
+      count_key_pass(team_i, gx, t, p, true);
     Event& e = out[0];
     e = {};
     e.type = EventType::Shot;
@@ -594,6 +617,8 @@ class EventDetector {
   float rel_x_ = 0.f, rel_y_ = 0.f, rel_t_ = 0.f, rel_opp_ = 99.f;
   float cur_x_ = 0.f, cur_y_ = 0.f;
   float last_ok_t_ = -1e9f;
+  float key_t_[2] = {-1e9f, -1e9f};  // each team's last key pass counted
+  float key_open_xg_[2]{};           // key pass xG of the move in progress, until a shot or the move ends
   std::uint8_t last_ok_team_ = 0;
   bool last_ok_counted_ = false;
   std::uint16_t last_shot_track_ = 0;

@@ -96,6 +96,11 @@ class Pipeline {
   TripleBuffer<FlowSnapshot>& flow() noexcept { return flow_buf_; }
   BlockingSpsc<FeedItem, 16>& feed() noexcept { return feed_; }
   std::atomic<std::uint8_t> dir_by_user{0};  // attack direction picked in the menu
+  std::atomic<std::uint8_t> half{1};         // 1 or 2, found at the break or set in the menu
+  // Card icons counted on the scorebug (CardWatch), per side; color 1 yellow, 2 red.
+  int bug_cards(int side, int color) const noexcept {
+    return side < 0 || side > 1 || color < 1 || color > 2 ? 0 : bug_cards_[side][color - 1].load(std::memory_order_relaxed);
+  }
   std::atomic<std::int64_t> thumb_ns{0};          // EMA of the thumbnail cost on T1
   std::atomic<bool> replay_over_budget{false};    // set once; the mini replay stays off
   void check_replay_budget();                      // present thread, once per presented frame
@@ -179,6 +184,10 @@ class Pipeline {
   std::int64_t ball_t0_ = -1;
   std::atomic<bool> ocr_again_{false};
   ScoreWatch score_watch_{};
+  CardWatch card_watch_{};
+  std::uint32_t card_tick_ = 0;
+  std::atomic<std::uint8_t> bug_cards_[2][2]{};
+  void set_half(bool second);
   std::uint32_t score_ref_seq_ = 0;
   std::atomic<std::uint8_t> score_px_[2]{};
   std::atomic<std::int64_t> video_ns_{0};

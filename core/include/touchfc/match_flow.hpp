@@ -18,7 +18,7 @@ namespace touchfc {
 // trackers run on T3.
 
 // T3 -> present, for the pop-ups.
-enum class FeedKind : std::uint8_t { Shot = 0, KeyPass, Turnover, Goal, SecondHalf };
+enum class FeedKind : std::uint8_t { Shot = 0, KeyPass, Turnover, Goal, SecondHalf, Card, Sub };  // Card, Sub: present only
 
 struct FeedItem {
   FeedKind kind = FeedKind::Shot;
@@ -173,6 +173,7 @@ class MatchFlow {
     if (s_.goal_n < 16) s_.goals[s_.goal_n++] = {static_cast<std::uint8_t>(s_.cur_bin), team};
   }
   void second_half() noexcept { s_.half2_bin = s_.cur_bin; }
+  void first_half() noexcept { s_.half2_bin = -1; }
 
   // attack_dir: team A's. high_m: a line this far from its goal is high.
   void line(float dt, const LinePlayer* p, int n, int attack_dir, float view_x0, float view_x1,
@@ -238,6 +239,8 @@ class HalfTime {
     return start;
   }
   bool second_half() const noexcept { return done_; }
+  // The user's pick; automatic detection stops once in the second half.
+  void force(bool second) noexcept { done_ = second; }
 
  private:
   float first_live_ = -1.f, last_live_ = -1.f;

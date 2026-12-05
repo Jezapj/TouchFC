@@ -107,7 +107,9 @@ enum class CmdType : std::uint8_t {
   SetScorebugRoi,  // f[0..3] = x, y, w, h in frame pixels; w = 0 back to auto
   TestReplay,      // mini replay of the last 5.5 s
   SwapTeams,       // A <-> B: seeds, tracks, stats and attack direction
-  AutoTeams        // forget clicks; find kits and direction again
+  AutoTeams,       // forget clicks; find kits and direction again
+  SetHalf,         // u8a = 1 or 2: the half being played (2 swaps ends)
+  ClearBugCards    // forget the scorebug's card icons; what is on it now is the new baseline
 };
 
 struct UiCommand {
@@ -161,6 +163,7 @@ struct Config {
   float shot_end_m = 9.f;            // a loose ball this close to the goal line ends a shot
   float shot_blind_m = 22.f;         // release this close, unseen, then dead: a shot (0 off)
   float key_pass_window_s = 5.f;     // completed pass then shot by the same team
+  float key_pass_cooldown_s = 1.5f;  // one key pass per team in this long
   // TFC rating (spec 11.5): xT-based, shown as rating_base + contributions
   float rating_pass_k = 3.f;
   float rating_press_mult = 1.25f;
@@ -229,6 +232,8 @@ struct Config {
   std::uint8_t bug_provider = 1;     // the provider's live or final score steers the score vote
   std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
   std::uint8_t replay_fps = 50;      // mini replay thumbnails a second (kReplayFpsMin..kReplayFpsMax)
+  std::uint8_t bug_cards = 1;        // card icons that appear on the scorebug count as cards (CardWatch)
+  std::uint8_t pad_end[3]{};         // explicit: no implicit padding (SeqLock copies the bytes)
 };
 
 // Config.layers: overlay pieces the user can switch off.
@@ -242,6 +247,7 @@ enum Layer : std::uint32_t {
   kLayerGoalBanner = 1u << 6,   // scorer banner
   kLayerReplayAuto = 1u << 7,   // key moments play by themselves (they are logged either way)
   kLayerPassMap = 1u << 8,      // pass direction / distance map on a dead ball
+  kLayerBookings = 1u << 9,     // card and substitution pop-ups
 };
 
 enum class MinimapDeadMode : std::uint8_t { Freeze = 0, Hide = 1 };

@@ -224,6 +224,66 @@ inline std::vector<GoalInfo> parse_goals(const std::string& text, const MatchInf
   return out;
 }
 
+// Cards and substitutions from a summary's keyEvents, in match order. Checked
+// against a live response (November 2026): type.type "yellow-card",
+// "red-card" (anything with "red" is a red, so a second yellow is one),
+// "substitution" with participants [on, off]; clock.value in seconds.
+struct Bookings {
+  std::vector<CardInfo> cards;
+  std::vector<SubInfo> subs;
+};
+
+inline Bookings parse_bookings(const std::string& text, const MatchInfo& m) {
+  Bookings out;
+  const auto j = detail::parse(text);
+  if (j.is_discarded()) return out;
+  std::vector<std::pair<double, CardInfo>> cards;
+  std::vector<std::pair<double, SubInfo>> subs;
+  for (const auto& e : j.value("keyEvents", detail::json::array())) {
+    if (!e.is_object()) continue;
+    const auto& ty = e.value("type", detail::json::object());
+    const std::string kind = ty.is_object() ? ty.value("type", "") : "";
+    const bool card = kind.find("card") != std::string::npos, sub = kind == "substitution";
+    if (!card && !sub) continue;
+    const auto& clock = e.value("clock", detail::json::object());
+    const double secs = clock.is_object() ? clock.value("value", 0.0) : 0.0;
+    const auto minute = static_cast<std::uint8_t>(std::min(250.0, secs / 60.0 + 1.0));
+    const std::uint32_t team = detail::to_u32(e.value("team", detail::json::object()), "id");
+    const std::uint8_t side = team && team == m.team[1].provider_id ? 1 : 0;
+    const std::uint32_t id = detail::to_u32(e, "id");
+    const auto& ps = e.value("participants", detail::json::array());
+    auto name = [&](std::size_t k, char* dst, std::size_t n) {
+      if (ps.is_array() && ps.size() > k && ps[k].is_object())
+        detail::copy(dst, n, ps[k].value("athlete", detail::json::object()), "displayName");
+    };
+    if (card) {
+      CardInfo c;
+      c.id = id;
+      c.side = side;
+      c.color = kind.find("red") != std::string::npos ? kCardRed : kCardYellow;
+      c.minute = minute;
+      c.source = kSrcProvider;
+      name(0, c.name, sizeof(c.name));
+      cards.emplace_back(secs, c);
+    } else {
+      SubInfo s;
+      s.id = id;
+      s.side = side;
+      s.minute = minute;
+      s.source = kSrcProvider;
+      name(0, s.on, sizeof(s.on));
+      name(1, s.off, sizeof(s.off));
+      subs.emplace_back(secs, s);
+    }
+  }
+  auto by_time = [](const auto& a, const auto& b) { return a.first < b.first; };
+  std::stable_sort(cards.begin(), cards.end(), by_time);
+  std::stable_sort(subs.begin(), subs.end(), by_time);
+  for (const auto& c : cards) out.cards.push_back(c.second);
+  for (const auto& s : subs) out.subs.push_back(s.second);
+  return out;
+}
+
 // The provider's score from a summary (header.competitions[0]): its state,
 // the score and the scoring plays. Sides follow m's provider ids.
 inline bool parse_provider(const std::string& text, const MatchInfo& m, ProviderScore& out) {
@@ -285,6 +345,7 @@ inline bool parse_roster(const std::string& text, TeamInfo& t) {
       if (dst) {
         tmp.starter = dst->starter;
         tmp.subbed = dst->subbed;
+        tmp.card = dst->card;
         tmp.place = dst->place;
         if (!tmp.pos[0]) std::memcpy(tmp.pos, dst->pos, sizeof(tmp.pos));
       }

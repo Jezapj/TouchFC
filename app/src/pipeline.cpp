@@ -297,6 +297,7 @@ void Pipeline::update_possession(FrameSlot& slot) {
     ep.shot_end_m = cfg.shot_end_m;
     ep.shot_blind_m = cfg.shot_blind_m;
     ep.key_pass_window_s = cfg.key_pass_window_s;
+    ep.key_pass_cooldown_s = cfg.key_pass_cooldown_s;
     ep.attack_dir = attack_dir.load(std::memory_order_relaxed);
     ep.rating_pass_k = cfg.rating_pass_k;
     ep.rating_press_mult = cfg.rating_press_mult;
@@ -1138,14 +1139,24 @@ void Pipeline::update_play(FrameSlot& slot, const Config& cfg) {
 
   // M18: the teams change ends at half time, whoever set the direction.
   if (cfg.half_gap_s && half_.step(play_t_s_, play_dead_, match_.clock_ms, static_cast<float>(cfg.half_gap_s))) {
-    attack_dir.store(-attack_dir.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    dir_ema_ = -dir_ema_;
-    flow_.set_bin(flow_bin());
-    flow_.second_half();
-    flow_dirty_ = true;
+    half_.force(false);
+    set_half(true);
     push_feed(FeedKind::SecondHalf, 0);
-    log_line("second half: attack direction swapped");
   }
+}
+
+// The half changes (at the break, or the user's pick): the teams change ends.
+void Pipeline::set_half(bool second) {
+  if (half_.second_half() == second) return;
+  half_.force(second);
+  half.store(second ? 2 : 1, std::memory_order_relaxed);
+  attack_dir.store(-attack_dir.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  dir_ema_ = -dir_ema_;
+  flow_.set_bin(flow_bin());
+  if (second) flow_.second_half();
+  else flow_.first_half();
+  flow_dirty_ = true;
+  log_line(second ? "second half: attack direction swapped" : "first half: attack direction swapped back");
 }
 
 // Provider kit colours seed team A (home) and B (away) when no click seed is
@@ -1241,6 +1252,7 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
         ep.rating_shot = cfg.rating_shot;
         ep.shot_zone_m = cfg.shot_zone_m;
         ep.key_pass_window_s = cfg.key_pass_window_s;
+        ep.key_pass_cooldown_s = cfg.key_pass_cooldown_s;
         ep.attack_dir = attack_dir.load(std::memory_order_relaxed);
         flow_.set_bin(flow_bin());
         Event added{};
@@ -1288,6 +1300,19 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
     }
   }
   for (int k = 0; k < 4; ++k) slot.bug_roi[k] = static_cast<std::int16_t>(roi ? roi[k] : 0);
+  // Card icons on the found bug, every 4th frame in play (the bug is up then,
+  // and the picture moves, so nothing in it stays put).
+  if (cfg.bug_cards && slot.bug_roi[2] > 0 && !play_dead_ && (++card_tick_ & 3) == 0) {
+    card_watch_.set(slot.bug_roi, match_.score_box);
+    if (card_watch_.frame(slot.bgra.get(), W, H, static_cast<int>(slot.stride), vt, 2000000000LL)) {
+      for (int s = 0; s < 2; ++s)
+        for (int c = 1; c <= 2; ++c)
+          bug_cards_[s][c - 1].store(static_cast<std::uint8_t>(card_watch_.count(s, c)), std::memory_order_relaxed);
+      log_line("scorebug card icons: home " + std::to_string(card_watch_.count(0, 1)) + "Y " +
+               std::to_string(card_watch_.count(0, 2)) + "R, away " + std::to_string(card_watch_.count(1, 1)) + "Y " +
+               std::to_string(card_watch_.count(1, 2)) + "R");
+    }
+  }
   // Scorebugs sit top left: read that whole area, so a wrong or late box
   // never hides the score. The found box still masks the ball detector.
   std::int32_t area[4] = {0, 0, W * cfg.bug_area_w_pct / 100, H * cfg.bug_area_h_pct / 100};
@@ -1363,6 +1388,12 @@ void Pipeline::run_t3() {
       } else if (command.type == CmdType::SetScorebugRoi) {
         for (int k = 0; k < 4; ++k) manual_roi_[k] = static_cast<std::int32_t>(command.f[k]);
         if (manual_roi_[2] <= 0) roi_finder_.reset();
+      } else if (command.type == CmdType::SetHalf && (command.u8a == 1 || command.u8a == 2)) {
+        set_half(command.u8a == 2);
+      } else if (command.type == CmdType::ClearBugCards) {
+        card_watch_.clear();
+        for (auto& s : bug_cards_)
+          for (auto& c : s) c.store(0, std::memory_order_relaxed);
       } else if (command.type == CmdType::TestReplay) {
         request_clip(play_t_s_ - kClipAfterS, nullptr, 2);
       } else if (command.type == CmdType::SetAnchor) {

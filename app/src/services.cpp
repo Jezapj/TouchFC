@@ -202,6 +202,85 @@ void Services::fetch_summary(bool fresh) {
     }
   } catch (...) {
   }
+  try {
+    merge_bookings(espn::parse_bookings(body, m_));
+  } catch (...) {
+  }
+  apply_bookings();  // the squad was read again: its flags come from the lists
+}
+
+std::uint8_t Services::minute_now() const {
+  return m_.clock_ms >= 0 ? static_cast<std::uint8_t>(std::min(250, m_.clock_ms / 60000 + 1)) : 0;
+}
+
+// The provider's cards and subs replace its earlier list. A manual entry the
+// provider now has too (same side and colour, or the same players) gives way
+// to it; the rest stay. Match order by minute.
+void Services::merge_bookings(const espn::Bookings& b) {
+  CardInfo cards[kCardsMax];
+  SubInfo subs[kSubsMax];
+  int nc = 0, ns = 0;
+  bool used[kCardsMax + kSubsMax]{};
+  auto same = [](const char* a, const char* b) { return !a[0] || !b[0] || std::strcmp(a, b) == 0; };
+  for (std::uint32_t i = 0; i < m_.card_n; ++i) {
+    const CardInfo& c = m_.cards[i];
+    if (c.source != kSrcManual) continue;
+    bool dup = false;
+    for (std::size_t k = 0; k < b.cards.size() && k < kCardsMax && !dup; ++k)
+      if (!used[k] && b.cards[k].side == c.side && b.cards[k].color == c.color && same(b.cards[k].name, c.name))
+        dup = used[k] = true;
+    if (!dup && nc < kCardsMax) cards[nc++] = c;
+  }
+  for (const CardInfo& c : b.cards)
+    if (nc < kCardsMax) cards[nc++] = c;
+  for (std::uint32_t i = 0; i < m_.sub_n; ++i) {
+    const SubInfo& s = m_.subs[i];
+    if (s.source != kSrcManual) continue;
+    bool dup = false;
+    for (std::size_t k = 0; k < b.subs.size() && k < kSubsMax && !dup; ++k)
+      if (!used[kCardsMax + k] && b.subs[k].side == s.side && same(b.subs[k].on, s.on) && same(b.subs[k].off, s.off))
+        dup = used[kCardsMax + k] = true;
+    if (!dup && ns < kSubsMax) subs[ns++] = s;
+  }
+  for (const SubInfo& s : b.subs)
+    if (ns < kSubsMax) subs[ns++] = s;
+  auto by_min = [](const auto& x, const auto& y) { return (x.minute ? x.minute : 255) < (y.minute ? y.minute : 255); };
+  std::stable_sort(cards, cards + nc, by_min);
+  std::stable_sort(subs, subs + ns, by_min);
+  const bool changed = static_cast<int>(m_.card_n) != nc || static_cast<int>(m_.sub_n) != ns ||
+                       std::memcmp(cards, m_.cards, sizeof(CardInfo) * nc) != 0 ||
+                       std::memcmp(subs, m_.subs, sizeof(SubInfo) * ns) != 0;
+  if (!changed) return;
+  if (nc > static_cast<int>(m_.card_n) || ns > static_cast<int>(m_.sub_n))
+    log_line("provider: " + std::to_string(nc) + " cards, " + std::to_string(ns) + " substitutions");
+  std::copy(cards, cards + nc, m_.cards);
+  std::copy(subs, subs + ns, m_.subs);
+  m_.card_n = static_cast<std::uint32_t>(nc);
+  m_.sub_n = static_cast<std::uint32_t>(ns);
+  apply_bookings();
+}
+
+// Squad flags from the lists: the worst card each player has, who went off
+// and who came on.
+void Services::apply_bookings() {
+  for (TeamInfo& t : m_.team)
+    for (int i = 0; i < t.n && i < kSquadMax; ++i) {
+      t.squad[i].card = kCardNone;
+      t.squad[i].subbed = 0;
+    }
+  auto find = [&](int side, const char* name) -> PlayerInfo* {
+    TeamInfo& t = m_.team[side & 1];
+    if (!name[0]) return nullptr;
+    for (int i = 0; i < t.n && i < kSquadMax; ++i)
+      if (std::strcmp(t.squad[i].name, name) == 0) return &t.squad[i];
+    return nullptr;
+  };
+  for (std::uint32_t i = 0; i < m_.card_n; ++i)
+    if (PlayerInfo* p = find(m_.cards[i].side, m_.cards[i].name)) p->card = std::max(p->card, m_.cards[i].color);
+  for (std::uint32_t i = 0; i < m_.sub_n; ++i) {
+    if (PlayerInfo* p = find(m_.subs[i].side, m_.subs[i].off)) p->subbed = 1;
+    if (PlayerInfo* p = find(m_.subs[i].side, m_.subs[i].on)) p->subbed = 2;
+  }
   dirty_ = true;
 }
 
@@ -703,12 +782,62 @@ void Services::handle(const ServiceCmd& c) {
       fetch_summary(true);
       break;
     case ServiceCmd::Kind::Sub: {
-      TeamInfo& t = m_.team[c.side & 1];
-      if (c.off < t.n && c.on < t.n) {
-        t.squad[c.off].subbed = 1;
-        t.squad[c.on].subbed = 2;
-        dirty_ = true;
+      const TeamInfo& t = m_.team[c.side & 1];
+      if (c.off < t.n && c.on < t.n && m_.sub_n < static_cast<std::uint32_t>(kSubsMax)) {
+        SubInfo& s = m_.subs[m_.sub_n++];
+        s = {};
+        std::memcpy(s.off, t.squad[c.off].name, sizeof(s.off));
+        std::memcpy(s.on, t.squad[c.on].name, sizeof(s.on));
+        s.id = manual_id_--;
+        s.side = c.side & 1;
+        s.minute = minute_now();
+        s.source = kSrcManual;
+        apply_bookings();
       }
+      break;
+    }
+    case ServiceCmd::Kind::Card: {
+      if (m_.card_n >= static_cast<std::uint32_t>(kCardsMax) || (c.on != kCardYellow && c.on != kCardRed)) break;
+      const TeamInfo& t = m_.team[c.side & 1];
+      CardInfo& k = m_.cards[m_.card_n++];
+      k = {};
+      if (c.off < t.n) std::memcpy(k.name, t.squad[c.off].name, sizeof(k.name));
+      k.id = manual_id_--;
+      k.side = c.side & 1;
+      // A second yellow for a named player is a red.
+      k.color = c.on == kCardYellow && c.off < t.n && t.squad[c.off].card == kCardYellow ? kCardRed : c.on;
+      k.minute = minute_now();
+      k.source = kSrcManual;
+      apply_bookings();
+      log_line(std::string("card from the menu: ") + (k.color == kCardRed ? "red " : "yellow ") + t.code);
+      break;
+    }
+    case ServiceCmd::Kind::UndoBooking: {
+      // The newest manual card or sub (manual ids count down).
+      std::uint32_t best = 0;
+      int bi = -1;
+      bool is_card = false;
+      for (std::uint32_t i = 0; i < m_.card_n; ++i)
+        if (m_.cards[i].source == kSrcManual && (bi < 0 || m_.cards[i].id < best)) {
+          best = m_.cards[i].id;
+          bi = static_cast<int>(i);
+          is_card = true;
+        }
+      for (std::uint32_t i = 0; i < m_.sub_n; ++i)
+        if (m_.subs[i].source == kSrcManual && (bi < 0 || m_.subs[i].id < best)) {
+          best = m_.subs[i].id;
+          bi = static_cast<int>(i);
+          is_card = false;
+        }
+      if (bi < 0) break;
+      if (is_card) {
+        std::copy(m_.cards + bi + 1, m_.cards + m_.card_n, m_.cards + bi);
+        --m_.card_n;
+      } else {
+        std::copy(m_.subs + bi + 1, m_.subs + m_.sub_n, m_.subs + bi);
+        --m_.sub_n;
+      }
+      apply_bookings();
       break;
     }
     case ServiceCmd::Kind::PlayLog:

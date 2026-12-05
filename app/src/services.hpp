@@ -22,7 +22,7 @@ class Pipeline;
 struct OcrCrop;
 
 struct ServiceCmd {
-  enum class Kind : std::uint8_t { SetLeague, SetTeams, ClearTeams, Refresh, Sub, PlayLog };
+  enum class Kind : std::uint8_t { SetLeague, SetTeams, ClearTeams, Refresh, Sub, PlayLog, Card, UndoBooking };
   std::uint32_t log_id = 0;  // PlayLog
   Kind kind = Kind::Refresh;
   char league[24]{};
@@ -30,8 +30,8 @@ struct ServiceCmd {
   std::uint32_t home = 0;   // provider team ids
   std::uint32_t away = 0;
   std::uint8_t side = 0;    // Sub: team index, squad index off and on
-  std::uint8_t off = 0;
-  std::uint8_t on = 0;
+  std::uint8_t off = 0;     // Card: squad index, 255 player not known
+  std::uint8_t on = 0;      // Card: CardColor
 };
 
 // M18: one saved key moment, as the Replays tab lists it.
@@ -70,6 +70,10 @@ class Services {
   void add_goal(int side);
   void drop_goal(int side);
   void resolve_goals();
+  void merge_bookings(const espn::Bookings& b);
+  void apply_bookings();
+  std::uint8_t minute_now() const;
+  std::uint32_t manual_id_ = 0xffffffffu;  // manual cards and subs count down from here
   void save_clip(const ClipBuffer& clip, int keep);
   void play_log(std::uint32_t id);
   struct LogClip {

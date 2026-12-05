@@ -97,6 +97,7 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(shot_end_m, Events, "shot end depth m", 2.f, 20.f, "A loose ball this close to the goal line ends a shot."),
     TOUCHFC_CFG(shot_blind_m, Events, "unseen shot range m (0 off)", 0.f, 40.f, "A ball released this close to goal, then lost with play going dead, counts as a shot. 0 turns it off."),
     TOUCHFC_CFG(key_pass_window_s, Events, "key pass window s", 1.f, 15.f, "A completed pass followed by a shot from the same team within this time is a key pass."),
+    TOUCHFC_CFG(key_pass_cooldown_s, Events, "key pass cooldown s", 0.f, 10.f, "After a key pass, another by the same team within this time is not counted (a run of passes in the box is one chance)."),
 
     TOUCHFC_CFG(rating_base, Rating, "base", 0.f, 10.f, "Rating every player starts the match on."),
     TOUCHFC_CFG(rating_pass_k, Rating, "pass: xT gain x", 0.f, 20.f, "Rating added per unit of threat (xT) a completed pass creates."),
@@ -124,6 +125,7 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(bug_paddle, Match, "scorebug: PaddleOCR re-read", 0, 1, "On: each word Windows OCR finds is read again by PaddleOCR (third_party/models/ppocr_rec.onnx and ppocr_dict.txt), better on digits and stylised fonts. Off, or without the model: Windows OCR only."),
     TOUCHFC_CFG(bug_provider, Match, "scorebug: check against the provider", 0, 1, "On: with the fixture found, a score change the provider agrees with (its live score, or for a finished match the goals by that minute) counts on one read; one it rules out needs twice the jump reads."),
     TOUCHFC_CFG(bug_provider_wait_s, Match, "scorebug: provider goal wait s", 10, 240, "A provider goal the scorebug has not shown is taken (banner, scorer, and a shot with xG by how it was scored) once the match clock on screen is this many seconds past the provider's goal time, so the scorebug and shot detection get that long to find it. With no clock read, once the provider has been ahead this long (live only)."),
+    TOUCHFC_CFG(bug_cards, Match, "scorebug: card icons", 0, 1, "On: a small red or yellow card that appears on the scorebug beside a team and stays is counted as a card for that team. Off: cards come from the provider and the menu only."),
     TOUCHFC_CFG(bug_jump_reads, Match, "scorebug: reads for a score jump", 3, 30, "One more goal for one side counts after 2 agreeing reads. Any other change (two goals at once, a jump like 2 to 16) needs this many, read at the normal pace (about 5 s apart)."),
 
     TOUCHFC_CFG(show_boxes, Overlay, "show boxes", 0, 1, "Draw detection boxes on the video."),
