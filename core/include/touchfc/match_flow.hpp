@@ -33,9 +33,11 @@ inline constexpr float kFlowShotXg = 4.f;
 inline constexpr float kFlowKeyPass = 0.5f;
 inline constexpr float kFlowKeyPassXg = 2.f;
 inline constexpr float kFlowGoal = 3.f;
-inline constexpr float kFlowThirdMult = 2.5f;  // possession in the attacking third counts this much more
-inline constexpr float kFlowPass = 0.12f;      // a completed pass ending in the attacking third
-inline constexpr float kFlowPassXt = 3.f;      // ... plus this times the xT it gained
+inline constexpr float kFlowThirdMult = 3.5f;  // possession in the attacking third counts this much more
+inline constexpr float kFlowPass = 0.3f;       // a completed pass ending in the attacking third
+inline constexpr float kFlowPassXt = 6.f;      // ... plus this times the xT it gained
+inline constexpr float kFlowHighWin = 0.4f;    // the ball won in the other team's half
+inline constexpr int kFlowShots = 64;          // shots kept for the chart's marks
 inline constexpr int kFlowPasses = 160;        // passes kept per team for the pass map
 
 // A pass in half metres, turned so the passing team attacks +x.
@@ -81,6 +83,14 @@ struct FlowSnapshot {
     std::uint8_t bin = 0;
     std::uint8_t team = 0;  // 1 or 2
   } goals[16]{};
+  struct ShotMark {
+    std::uint8_t bin = 0;
+    std::uint8_t team = 0;  // 1 or 2
+    std::uint8_t xg = 0;    // hundredths
+    std::uint8_t pad = 0;
+  } shots[kFlowShots]{};    // the first kFlowShots of the match
+  std::uint16_t shot_n = 0;
+  std::uint16_t pad2 = 0;
   // The last kFlowPasses passes per team, a ring: pass_n counts every pass.
   PassMark passes[2][kFlowPasses]{};
   std::uint32_t pass_n[2]{};
@@ -97,6 +107,36 @@ static_assert(std::is_trivially_copyable_v<FeedItem>);
 inline float flow_value(const FlowSnapshot& s, int bin) noexcept {
   auto d = [&](int b) { return b < 0 || b >= kFlowBins ? 0.f : s.threat[0][b] - s.threat[1][b]; };
   return 0.25f * d(bin - 1) + 0.5f * d(bin) + 0.25f * d(bin + 1);
+}
+
+// The chart's curve over the first n minutes: A's threat minus B's, each
+// minute a Gaussian blend of the three either side (sigma 1.3 minutes) so
+// pressure reads as a wave, not one spike per event; then scaled so the
+// typical minute sits near half height (1.4 x the 75th percentile of the
+// magnitudes, at least 0.6) and squashed by tanh into -1..1, so a goal or a
+// big chance tops out instead of flattening everything else.
+inline void flow_curve(const FlowSnapshot& s, float* out, int n) noexcept {
+  if (n <= 0) return;
+  if (n > kFlowBins) n = kFlowBins;
+  constexpr int kR = 3;
+  float w[kR + 1];
+  for (int d = 0; d <= kR; ++d) w[d] = std::exp(-0.5f * static_cast<float>(d * d) / (1.3f * 1.3f));
+  float mag[kFlowBins];
+  for (int b = 0; b < n; ++b) {
+    float v = 0.f, ws = 0.f;
+    for (int d = -kR; d <= kR; ++d) {
+      const int k = b + d;
+      if (k < 0 || k >= n) continue;
+      const float wk = w[d < 0 ? -d : d];
+      v += wk * (s.threat[0][k] - s.threat[1][k]);
+      ws += wk;
+    }
+    out[b] = ws > 0.f ? v / ws : 0.f;
+    mag[b] = std::fabs(out[b]);
+  }
+  std::sort(mag, mag + n);
+  const float scale = std::fmax(0.6f, 1.4f * mag[(n - 1) * 3 / 4]);
+  for (int b = 0; b < n; ++b) out[b] = std::tanh(out[b] / scale);
 }
 
 struct LinePlayer {
@@ -148,7 +188,14 @@ class MatchFlow {
     const bool third = bx * static_cast<float>(dir) > 17.5f;
     add(team, xt_at(bx, by, dir) * (third ? kFlowThirdMult : 1.f) * dt);
   }
-  void shot(std::uint8_t team, float xg) noexcept { add(team, kFlowShotBase + kFlowShotXg * xg); }
+  void shot(std::uint8_t team, float xg) noexcept {
+    add(team, kFlowShotBase + kFlowShotXg * xg);
+    if ((team == 1 || team == 2) && s_.shot_n < kFlowShots)
+      s_.shots[s_.shot_n++] = {static_cast<std::uint8_t>(s_.cur_bin), team,
+                               static_cast<std::uint8_t>(std::lround(std::fmin(1.f, std::fmax(0.f, xg)) * 100.f)), 0};
+  }
+  // A ball won in the other team's half: the press is part of the pressure.
+  void high_win(std::uint8_t team) noexcept { add(team, kFlowHighWin); }
   void key_pass(std::uint8_t team, float xg = 0.f) noexcept { add(team, kFlowKeyPass + kFlowKeyPassXg * xg); }
   // Every pass goes to the pass map; a completed one that ends in the
   // attacking third adds a little threat. attack_dir: team A's.
@@ -171,6 +218,31 @@ class MatchFlow {
     if (team != 1 && team != 2) return;
     add(team, kFlowGoal);
     if (s_.goal_n < 16) s_.goals[s_.goal_n++] = {static_cast<std::uint8_t>(s_.cur_bin), team};
+  }
+  // A goal the scorebug took back (a misread, or ruled out): the team's
+  // newest mark goes, and the jump it added.
+  void undo_goal(std::uint8_t team) noexcept {
+    for (int i = s_.goal_n - 1; i >= 0; --i) {
+      if (s_.goals[i].team != team) continue;
+      const int b = s_.goals[i].bin;
+      s_.threat[team - 1][b] = std::fmax(0.f, s_.threat[team - 1][b] - kFlowGoal);
+      for (int k = i; k + 1 < s_.goal_n; ++k) s_.goals[k] = s_.goals[k + 1];
+      --s_.goal_n;
+      return;
+    }
+  }
+  // A shot added for a goal that was taken back: the team's newest mark goes,
+  // and the threat it added.
+  void undo_shot(std::uint8_t team) noexcept {
+    for (int i = s_.shot_n - 1; i >= 0; --i) {
+      if (s_.shots[i].team != team) continue;
+      const int b = s_.shots[i].bin;
+      const float xg = static_cast<float>(s_.shots[i].xg) * 0.01f;
+      s_.threat[team - 1][b] = std::fmax(0.f, s_.threat[team - 1][b] - (kFlowShotBase + kFlowShotXg * xg));
+      for (int k = i; k + 1 < s_.shot_n; ++k) s_.shots[k] = s_.shots[k + 1];
+      --s_.shot_n;
+      return;
+    }
   }
   void second_half() noexcept { s_.half2_bin = s_.cur_bin; }
   void first_half() noexcept { s_.half2_bin = -1; }
@@ -203,6 +275,7 @@ class MatchFlow {
   void swap_teams() noexcept {
     for (int b = 0; b < kFlowBins; ++b) std::swap(s_.threat[0][b], s_.threat[1][b]);
     for (int i = 0; i < s_.goal_n; ++i) s_.goals[i].team = static_cast<std::uint8_t>(3 - s_.goals[i].team);
+    for (int i = 0; i < s_.shot_n; ++i) s_.shots[i].team = static_cast<std::uint8_t>(3 - s_.shots[i].team);
     s_.line.swap();
     std::swap(s_.passes[0], s_.passes[1]);
     std::swap(s_.pass_n[0], s_.pass_n[1]);
@@ -300,6 +373,35 @@ inline bool find_player(const char* text, const MatchInfo& m, int& side, int& id
   return true;
 }
 
+// A card caption in OCR text: "RED CARD", "Yellow card", "REDCARD", or
+// "SECOND YELLOW" (a red). Whole words only: "Fred Cardoso" is not one.
+// 0 none, kCardYellow or kCardRed.
+inline std::uint8_t card_caption(const char* text) noexcept {
+  char w[32][16];
+  int n = 0;
+  for (const char* p = text; *p && n < 32;) {
+    if (!detail::wordch(*p)) {
+      ++p;
+      continue;
+    }
+    int k = 0;
+    while (detail::wordch(*p)) {
+      if (k < 15) w[n][k++] = detail::lower(*p);
+      ++p;
+    }
+    w[n][k] = 0;
+    ++n;
+  }
+  auto is = [&](int i, const char* s) { return i < n && std::strcmp(w[i], s) == 0; };
+  std::uint8_t out = 0;
+  for (int i = 0; i < n; ++i) {
+    if (is(i, "redcard") || (is(i, "red") && is(i + 1, "card")) || (is(i, "second") && is(i + 1, "yellow")))
+      return kCardRed;
+    if (is(i, "yellowcard") || (is(i, "yellow") && is(i + 1, "card"))) out = kCardYellow;
+  }
+  return out;
+}
+
 // Lineup graphic. depth 0 is the keeper, 1 the furthest forward; lat -1 is the
 // team's left, +1 its right.
 struct XiSpot {
@@ -308,9 +410,29 @@ struct XiSpot {
   float lat = 0.f;
 };
 
-// Starters into the rows of the formation ("4-2-3-1"), in the provider's
-// formation order, each row left to right from the position code ("CD-L",
-// "RB"). No usable formation: 4-3-3 for eleven. Returns the count (up to 11).
+// How far forward a provider position code plays: keeper 0, back line 1,
+// wing-back 2, holding 3, midfield 4, attacking midfield and wide forwards 5,
+// second strikers ("CF-L" behind an "F") 6, the striker 7. Unknown: midfield.
+inline int position_depth(const char* pos) noexcept {
+  char c[8]{};
+  int n = 0;
+  for (; pos[n] && pos[n] != '-' && n < 7; ++n) c[n] = pos[n];
+  auto is = [&](const char* k) { return std::strcmp(c, k) == 0; };
+  if (is("G") || is("GK")) return 0;
+  if (is("CD") || is("CB") || is("LB") || is("RB") || is("D") || is("SW")) return 1;
+  if (is("LWB") || is("RWB") || is("WB")) return 2;
+  if (is("DM") || is("CDM")) return 3;
+  if (is("AM") || is("CAM") || is("LW") || is("RW") || is("LF") || is("RF")) return 5;
+  if (is("CF") || is("SS")) return 6;
+  if (is("F") || is("ST")) return 7;
+  return 4;
+}
+
+// Starters into the rows of the formation ("4-2-3-1"), back to front by
+// position code, the provider's formation place breaking ties, each row left
+// to right from the code ("CD-L", "RB"). The place alone is not row order:
+// in a 4-2-3-1 the left winger is 11 and the striker 9. No usable formation:
+// 4-3-3 for eleven. Returns the count (up to 11).
 inline int layout_xi(const TeamInfo& t, XiSpot out[11]) noexcept {
   std::uint8_t ids[11];
   int n = 0;
@@ -319,6 +441,8 @@ inline int layout_xi(const TeamInfo& t, XiSpot out[11]) noexcept {
   if (n == 0) return 0;
   // Stable: players without a place keep the roster order, after the placed.
   std::stable_sort(ids, ids + n, [&](std::uint8_t a, std::uint8_t b) {
+    const int da = position_depth(t.squad[a].pos), db = position_depth(t.squad[b].pos);
+    if (da != db) return da < db;
     const int pa = t.squad[a].place ? t.squad[a].place : 99, pb = t.squad[b].place ? t.squad[b].place : 99;
     return pa < pb;
   });

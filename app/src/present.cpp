@@ -308,7 +308,6 @@ class App {
   int book_seen_n_ = 0;
   std::uint32_t book_event_ = 0xffffffffu;
   bool book_any_ = false;
-  std::uint8_t bug_seen_[2][2]{};
   int card_player_[2] = {-1, -1};  // Match tab: who the next card is for
   // Big instant replay: asked for (waiting for the clip), then on screen until closed.
   bool big_wait_ = false, big_replay_ = false;
@@ -1552,12 +1551,9 @@ void App::popup(const char* text, std::uint8_t team, FeedKind kind, float second
   dst->until = now_ns() + static_cast<TimeNs>(static_cast<double>(seconds) * 1.0e9);
 }
 
-// Cards on show for a side: the provider's and the menu's, or the scorebug's
-// icons when it has more.
-int App::cards_shown(int side, std::uint8_t color) const {
-  const int bug = pipe_ ? pipe_->bug_cards(side, color) : 0;
-  return std::max(match_.cards_of(side, color), bug);
-}
+// Cards on show for a side: the provider's, the menu's and the scorebug
+// captions'.
+int App::cards_shown(int side, std::uint8_t color) const { return match_.cards_of(side, color); }
 
 // A pop-up for each new card and substitution. A provider entry waits until
 // the scorebug clock reaches its minute (a stream behind live is not
@@ -1619,17 +1615,6 @@ void App::pump_bookings() {
                   u.off[0] ? surname(u.off) : "?", min);
     popup(text, static_cast<std::uint8_t>((u.side & 1) + 1), FeedKind::Sub, std::max(popup_s_, 6.f));
   }
-  // The scorebug's own icons, when they show a card the lists do not have.
-  if (pipe_)
-    for (int sd = 0; sd < 2; ++sd)
-      for (std::uint8_t col = kCardYellow; col <= kCardRed; ++col) {
-        const int n = pipe_->bug_cards(sd, col);
-        if (n > bug_seen_[sd][col - 1] && n > match_.cards_of(sd, col) && show) {
-          std::snprintf(text, sizeof(text), "%s card   %s   (scorebug)", col == kCardRed ? "Red" : "Yellow", code(sd));
-          popup(text, static_cast<std::uint8_t>(sd + 1), FeedKind::Card, std::max(popup_s_, 6.f), col);
-        }
-        bug_seen_[sd][col - 1] = static_cast<std::uint8_t>(n);
-      }
 }
 
 namespace {
@@ -1993,11 +1978,10 @@ void App::draw_momentum(float w) {
   const float mid = 0.5f * (y0 + y1), half = 0.5f * (y1 - y0);
   const int nb = std::clamp(static_cast<int>(flow_.max_bin) + 1, 1, kFlowBins);
   const int xmax = nb <= 45 ? 45 : nb <= 90 ? 90 : (nb + 4) / 5 * 5;
-  float scale = 1.f;
-  for (int b = 0; b < nb; ++b) scale = std::max(scale, std::fabs(flow_value(flow_, b)));
+  float curve[kFlowBins];
+  flow_curve(flow_, curve, nb);  // -1..1, smoothed and scaled to the run of play
   auto X = [&](float minute) { return x0 + minute / static_cast<float>(xmax) * (x1 - x0); };
-  auto Y = [&](float v) { return mid - v / scale * half * 0.92f; };
-  const ImU32 col[2] = {with_alpha(kit_color(0), 0.9f * alpha), with_alpha(kit_color(1), 0.9f * alpha)};
+  auto Y = [&](float v) { return mid - v * half * 0.9f; };
   const ImU32 grid = with_alpha(IM_COL32(255, 255, 255, 40), alpha), ink = with_alpha(IM_COL32(200, 204, 210, 255), alpha);
   for (int m = 0; m <= xmax; m += 15) {
     dl->AddLine(ImVec2(X(static_cast<float>(m)), y0), ImVec2(X(static_cast<float>(m)), y1), grid);
@@ -2007,25 +1991,47 @@ void App::draw_momentum(float w) {
     dl->AddText(font, sm_fs, ImVec2(std::clamp(X(static_cast<float>(m)) - 0.5f * ls.x, p.x + 2.f, p.x + w - ls.x - 2.f), y1 + 3.f),
                 ink, lab);
   }
-  // Area between the curve and the axis, split where it crosses.
+  // The curve: Catmull-Rom through the minute centres, 4 steps a minute,
+  // filled toward the axis in the leading team's colour, strong at the curve
+  // and fading at the axis, with a bright edge.
+  auto at = [&](int b) { return curve[std::clamp(b, 0, nb - 1)]; };
+  auto spline = [&](float u) {  // u in minutes from the first centre
+    const int b = static_cast<int>(std::floor(u));
+    const float f = u - static_cast<float>(b);
+    const float p0 = at(b - 1), p1 = at(b), p2 = at(b + 1), p3 = at(b + 2);
+    const float v = 0.5f * (2.f * p1 + (-p0 + p2) * f + (2.f * p0 - 5.f * p1 + 4.f * p2 - p3) * f * f +
+                            (-p0 + 3.f * p1 - 3.f * p2 + p3) * f * f * f);
+    return std::clamp(v, -1.f, 1.f);
+  };
   const ImDrawListFlags flags = dl->Flags;
   dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;  // mixed winding below
-  auto side = [&](float v) { return col[v >= 0.f ? 0 : 1]; };
-  if (nb == 1) {
-    const float v = flow_value(flow_, 0);
-    dl->AddRectFilled(ImVec2(X(0.f), std::min(mid, Y(v))), ImVec2(X(1.f), std::max(mid, Y(v))), side(v));
-  }
-  for (int b = 0; b + 1 < nb; ++b) {
-    const float v0 = flow_value(flow_, b), v1 = flow_value(flow_, b + 1);
-    const float xa = X(static_cast<float>(b) + 0.5f), xb = X(static_cast<float>(b) + 1.5f);
-    if (v0 * v1 >= 0.f) {
-      dl->AddQuadFilled(ImVec2(xa, mid), ImVec2(xa, Y(v0)), ImVec2(xb, Y(v1)), ImVec2(xb, mid), side(v0 + v1));
+  auto fill = [&](float xa, float va, float xb, float vb) {
+    const float v = 0.5f * (va + vb);
+    const ImU32 c = kit_color(v >= 0.f ? 0 : 1);
+    const float k = 0.45f + 0.5f * std::fabs(v);  // stronger where the pressure is
+    grad_quad(dl, ImVec2(xa, Y(va)), ImVec2(xb, Y(vb)), ImVec2(xb, mid), ImVec2(xa, mid),
+              with_alpha(c, k * 0.95f * alpha), with_alpha(c, 0.12f * alpha));
+  };
+  constexpr int kSteps = 4;
+  const float u_end = static_cast<float>(nb - 1);
+  float pu = 0.f, pv = spline(0.f);
+  if (nb == 1) fill(X(0.f), pv, X(1.f), pv);
+  for (int i = 1; i <= (nb - 1) * kSteps; ++i) {
+    const float u = std::min(u_end, static_cast<float>(i) / kSteps);
+    const float v = spline(u);
+    const float xa = X(pu + 0.5f), xb = X(u + 0.5f);
+    if (pv * v >= 0.f) {
+      fill(xa, pv, xb, v);
     } else {
-      const float xz = xa + (xb - xa) * std::fabs(v0) / (std::fabs(v0) + std::fabs(v1));
-      dl->AddTriangleFilled(ImVec2(xa, mid), ImVec2(xa, Y(v0)), ImVec2(xz, mid), side(v0));
-      dl->AddTriangleFilled(ImVec2(xz, mid), ImVec2(xb, Y(v1)), ImVec2(xb, mid), side(v1));
+      const float xz = xa + (xb - xa) * std::fabs(pv) / (std::fabs(pv) + std::fabs(v));
+      dl->AddTriangleFilled(ImVec2(xa, mid), ImVec2(xa, Y(pv)), ImVec2(xz, mid),
+                            with_alpha(kit_color(pv >= 0.f ? 0 : 1), 0.5f * alpha));
+      dl->AddTriangleFilled(ImVec2(xz, mid), ImVec2(xb, Y(v)), ImVec2(xb, mid),
+                            with_alpha(kit_color(v >= 0.f ? 0 : 1), 0.5f * alpha));
     }
-    dl->AddLine(ImVec2(xa, Y(v0)), ImVec2(xb, Y(v1)), with_alpha(IM_COL32(255, 255, 255, 150), alpha), 1.f);
+    dl->AddLine(ImVec2(xa, Y(pv)), ImVec2(xb, Y(v)), with_alpha(IM_COL32(255, 255, 255, 200), alpha), 1.5f);
+    pu = u;
+    pv = v;
   }
   dl->Flags = flags;
   dl->AddLine(ImVec2(x0, mid), ImVec2(x1, mid), with_alpha(IM_COL32(255, 255, 255, 170), alpha), 1.f);
@@ -2033,6 +2039,15 @@ void App::draw_momentum(float w) {
     const float x = X(static_cast<float>(flow_.half2_bin));
     dl->AddLine(ImVec2(x, y0), ImVec2(x, y1), with_alpha(IM_COL32(255, 255, 255, 150), alpha), 1.5f);
     dl->AddText(font, sm_fs, ImVec2(x + 3.f, y0), ink, "HT");
+  }
+  // Shots: a tick out from the axis toward the shooting team's side, longer
+  // and brighter with the xG.
+  for (int i = 0; i < flow_.shot_n; ++i) {
+    const auto& sh = flow_.shots[i];
+    const float x = X(static_cast<float>(sh.bin) + 0.5f), xg = static_cast<float>(sh.xg) * 0.01f;
+    const float len = (0.08f + 0.25f * std::sqrt(xg)) * half * (sh.team == 1 ? -1.f : 1.f);
+    dl->AddLine(ImVec2(x, mid), ImVec2(x, mid + len), with_alpha(IM_COL32(255, 255, 255, 255), (0.45f + 0.5f * xg) * alpha), 2.f);
+    dl->AddCircleFilled(ImVec2(x, mid + len), 1.5f + 3.f * std::sqrt(xg), with_alpha(kit_color(sh.team - 1), alpha));
   }
   for (int i = 0; i < flow_.goal_n; ++i) {
     const auto& g = flow_.goals[i];
@@ -2948,7 +2963,7 @@ void App::post_card(int side, int idx, std::uint8_t color) {
 // scorebug's icon count, and undo for the menu's own.
 void App::draw_bookings() {
   ImGui::SeparatorText("Cards and substitutions");
-  static constexpr const char* kSrc[] = {"", "scorebug", "provider", "you"};
+  static constexpr const char* kSrc[] = {"", "caption", "provider", "you"};
   if (match_.card_n + match_.sub_n == 0) ImGui::TextDisabled("None yet. The provider's come in every 30 s while the match is on.");
   if (ImGui::BeginTable("book", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
     for (std::uint32_t i = 0; i < match_.card_n; ++i) {
@@ -2987,17 +3002,8 @@ void App::draw_bookings() {
     services_->post(c);
   }
   ImGui::SetItemTooltip("Removes the newest card or substitution you added here. The provider's stay.");
-  if (pipe_->config().load().bug_cards) {
-    ImGui::Text("Scorebug card icons: %s %dY %dR,  %s %dY %dR", code(0), pipe_->bug_cards(0, kCardYellow),
-                pipe_->bug_cards(0, kCardRed), code(1), pipe_->bug_cards(1, kCardYellow), pipe_->bug_cards(1, kCardRed));
-    ImGui::SameLine();
-    if (ImGui::SmallButton("reset")) {
-      UiCommand c;
-      c.type = CmdType::ClearBugCards;
-      push_cmd(c);
-    }
-    ImGui::SetItemTooltip("Wrong count? Forget the icons; whatever is on the scorebug now is ignored from here on.");
-  }
+  if (pipe_->config().load().bug_card_text)
+    ImGui::TextDisabled("A \"Red Card\" or \"Yellow Card\" caption read near the scorebug, with a player's name, adds that card.");
 }
 
 // Home tab: the half, instant replay, and a card in one click.

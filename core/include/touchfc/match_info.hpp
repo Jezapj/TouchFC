@@ -105,7 +105,7 @@ struct MatchInfo {
   MatchSource source = MatchSource::None;
   std::uint8_t teams_ok = 0;    // both sides identified
   std::uint8_t lineup_ok = 0;   // starting XIs known
-  std::uint8_t pad = 0;
+  std::uint8_t prov_state = 0;  // the provider's view of the fixture: 0 none, 1 not started, 2 in play, 3 final
   std::int32_t clock_ms = -1;   // scorebug clock
   std::int32_t roi[4]{};        // scorebug x, y, w, h in frame pixels; w = 0 until found
   TeamInfo team[2]{};           // 0 home (left on the scorebug), 1 away
@@ -115,8 +115,8 @@ struct MatchInfo {
   GoalInfo goals[kGoalsMax]{};
   std::int16_t score_box[2][4]{};  // where each score sits on the bug, frame pixels (x, y, w, h); w 0 unknown
   std::uint32_t score_ref_seq = 0;  // bumps when T3 should take a new reference of those pixels (ScoreWatch)
-  // Cards and substitutions in match order (provider and menu; the
-  // scorebug's card icons are counted on T3, Pipeline::bug_cards).
+  // Cards and substitutions in match order: the provider's, the menu's, and
+  // cards from a caption the scorebug OCR read ("RED CARD  Saka").
   std::uint32_t card_n = 0;
   std::uint32_t sub_n = 0;
   CardInfo cards[kCardsMax]{};

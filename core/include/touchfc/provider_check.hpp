@@ -67,6 +67,19 @@ inline const GoalInfo* provider_play(const ProviderScore& p, int s, int k) noexc
   return nullptr;
 }
 
+// Whether the provider backs side s going from cur (-1 unknown) to v: 1 yes,
+// -1 no, 0 no view (no provider score). Live, a stream may be behind or
+// ahead of it: a score up to the provider's is backed (it has counted that
+// goal), a goal taken back only when the provider does not have it either.
+// Finished: provider_view (the clock and the plays place it).
+inline int provider_backs(const ProviderScore& p, int s, int cur, int v, int clock_ms) noexcept {
+  if (v < 0 || s < 0 || s > 1 || v == cur) return 0;
+  if (p.state == 3) return provider_view(p, s, v, clock_ms);
+  if (p.state != 2 || p.score[s] < 0) return 0;
+  if (cur < 0 || v > cur) return v <= p.score[s] ? 1 : -1;
+  return p.score[s] <= v ? 1 : -1;
+}
+
 // Both sides of a change (cur to h, a) in one: -1 if a changed side does not
 // fit, 1 if every changed side fits, else 0.
 inline int provider_prior(const ProviderScore& p, int cur_h, int cur_a, int h, int a, int clock_ms) noexcept {

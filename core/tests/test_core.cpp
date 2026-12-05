@@ -1919,7 +1919,7 @@ TEST_CASE("events: a back-pass toward the team's own goal is never a shot") {
 
 TEST_CASE("config: no implicit padding after the M18 fields") {
   REQUIRE(offsetof(Config, pad_end) + sizeof(Config::pad_end) == sizeof(Config));
-  REQUIRE(offsetof(Config, bug_cards) == offsetof(Config, replay_fps) + 1);
+  REQUIRE(offsetof(Config, bug_card_text) == offsetof(Config, replay_fps) + 1);
   const Config d{};
   REQUIRE((d.layers & kLayerHeat) != 0);
   REQUIRE(d.replay_log_n == 8);
@@ -2911,74 +2911,6 @@ TEST_CASE("CTC greedy decode") {
   REQUIRE(conf == 0.f);
 }
 
-namespace {
-// A grey 400x60 bug at (20, 10) in a 640x120 BGRA frame.
-struct BugFrame {
-  static constexpr int W = 640, H = 120;
-  std::vector<std::uint8_t> px = std::vector<std::uint8_t>(static_cast<std::size_t>(W) * H * 4, 0);
-  BugFrame() { rect(20, 10, 400, 60, 60, 60, 60); }
-  void rect(int x, int y, int w, int h, int b, int g, int r) {
-    for (int j = y; j < y + h; ++j)
-      for (int i = x; i < x + w; ++i) {
-        std::uint8_t* p = &px[(static_cast<std::size_t>(j) * W + i) * 4];
-        p[0] = static_cast<std::uint8_t>(b);
-        p[1] = static_cast<std::uint8_t>(g);
-        p[2] = static_cast<std::uint8_t>(r);
-        p[3] = 255;
-      }
-  }
-};
-}  // namespace
-
-TEST_CASE("CardWatch: a new card icon that stays counts for the nearer side; the baseline never does") {
-  const std::int16_t roi[4] = {20, 10, 400, 60};
-  const std::int16_t box[2][4] = {{150, 20, 20, 30}, {260, 20, 20, 30}};
-  CardWatch w;
-  w.set(roi, box);
-  BugFrame f;
-  f.rect(30, 15, 40, 50, 30, 30, 220);  // a red crest from the start: baseline (and too wide)
-  f.rect(380, 25, 9, 14, 30, 30, 230);  // a red card shape from the start: baseline
-  const std::int64_t ms = 1000000;
-  std::int64_t t = 0;
-  auto run = [&](int ms_total) {
-    bool up = false;
-    for (int k = 0; k < ms_total / 100; ++k, t += 100 * ms)
-      up |= w.frame(f.px.data(), BugFrame::W, BugFrame::H, BugFrame::W * 4, t, 2000 * ms);
-    return up;
-  };
-  REQUIRE_FALSE(run(4000));
-  REQUIRE(w.count(0, kCardRed) + w.count(1, kCardRed) == 0);
-  // A red card appears beside the away score and stays.
-  f.rect(290, 25, 9, 14, 30, 30, 230);
-  REQUIRE_FALSE(run(1000));  // not yet held long enough
-  REQUIRE(run(1500));
-  REQUIRE(w.count(1, kCardRed) == 1);
-  REQUIRE(w.count(0, kCardRed) == 0);
-  // A yellow one flashes up by the home score for half a second: nothing.
-  f.rect(120, 25, 9, 14, 30, 220, 240);
-  run(500);
-  f.rect(120, 25, 9, 14, 60, 60, 60);
-  run(3000);
-  REQUIRE(w.count(0, kCardYellow) == 0);
-  // The bug hides (a replay): the count stays.
-  f.rect(20, 10, 400, 60, 0, 0, 0);
-  run(2000);
-  REQUIRE(w.count(1, kCardRed) == 1);
-  // A new bug box starts again.
-  const std::int16_t roi2[4] = {20, 10, 380, 60};
-  w.set(roi2, box);
-  REQUIRE(w.count(1, kCardRed) == 0);
-}
-
-TEST_CASE("CardWatch: pixel classes") {
-  const std::uint8_t red[4] = {30, 30, 220, 255}, yel[4] = {30, 210, 240, 255}, skin[4] = {120, 150, 210, 255},
-                     orange[4] = {20, 120, 240, 255};
-  REQUIRE(CardWatch::pixel_class(red) == kCardRed);
-  REQUIRE(CardWatch::pixel_class(yel) == kCardYellow);
-  REQUIRE(CardWatch::pixel_class(skin) == 0);
-  REQUIRE(CardWatch::pixel_class(orange) == kCardRed);  // a deep orange reads red; only a card shape counts
-}
-
 TEST_CASE("espn: cards and substitutions from keyEvents") {
   MatchInfo m;
   m.team[0].provider_id = 337;
@@ -3019,4 +2951,186 @@ TEST_CASE("HalfTime: the user's pick holds") {
   REQUIRE_FALSE(h.step(10.f, false, 50 * 60000, 300.f));  // already in the second half
   h.force(false);
   REQUIRE_FALSE(h.second_half());
+}
+
+TEST_CASE("layout_xi: rows by position code, not formation place (ESPN 4-2-3-1 and 3-4-2-1)") {
+  TeamInfo t;
+  auto add = [&](const char* name, const char* pos, int place) {
+    PlayerInfo& p = t.squad[t.n++];
+    std::snprintf(p.name, sizeof(p.name), "%s", name);
+    std::snprintf(p.pos, sizeof(p.pos), "%s", pos);
+    p.starter = 1;
+    p.place = static_cast<std::uint8_t>(place);
+  };
+  // As the provider lists them (Man Utd, 28 Nov 2026).
+  std::snprintf(t.formation, sizeof(t.formation), "4-2-3-1");
+  add("Lammens", "G", 1);
+  add("Maguire", "CD-L", 6);
+  add("Yoro", "CD-R", 5);
+  add("Martinez", "LB", 3);
+  add("Dalot", "RB", 2);
+  add("Fernandes", "AM", 10);
+  add("Mainoo", "LM", 4);
+  add("Tielemans", "RM", 8);
+  add("Zirkzee", "F", 9);
+  add("Dorgu", "AM-L", 11);
+  add("Diallo", "AM-R", 7);
+  XiSpot s[11];
+  REQUIRE(layout_xi(t, s) == 11);
+  auto name = [&](int k) { return std::string(t.squad[s[k].idx].name); };
+  REQUIRE(name(0) == "Lammens");
+  REQUIRE(name(1) == "Martinez");  // back four, left to right
+  REQUIRE(name(2) == "Maguire");
+  REQUIRE(name(3) == "Yoro");
+  REQUIRE(name(4) == "Dalot");
+  REQUIRE(name(5) == "Mainoo");  // the two holding
+  REQUIRE(name(6) == "Tielemans");
+  REQUIRE(name(7) == "Dorgu");  // the three behind the striker
+  REQUIRE(name(8) == "Fernandes");
+  REQUIRE(name(9) == "Diallo");
+  REQUIRE(name(10) == "Zirkzee");  // the striker alone at the top
+  REQUIRE(s[10].depth == 1.f);
+  REQUIRE(s[7].depth < 1.f);
+
+  // 3-4-2-1: "CF-L" / "CF-R" are the two behind the "F".
+  TeamInfo u;
+  t = u;
+  std::snprintf(t.formation, sizeof(t.formation), "3-4-2-1");
+  add("K", "G", 1);
+  add("RWB", "RM", 2);
+  add("LWB", "LM", 3);
+  add("CBL", "CD-L", 4);
+  add("CB", "CD", 5);
+  add("CBR", "CD-R", 6);
+  add("CMR", "CM-R", 7);
+  add("CML", "CM-L", 8);
+  add("ST", "F", 9);
+  add("AMR", "CF-R", 10);
+  add("AML", "CF-L", 11);
+  REQUIRE(layout_xi(t, s) == 11);
+  REQUIRE(name(1) == "CBL");
+  REQUIRE(name(4) == "LWB");
+  REQUIRE(name(7) == "RWB");
+  REQUIRE(name(8) == "AML");
+  REQUIRE(name(9) == "AMR");
+  REQUIRE(name(10) == "ST");
+}
+
+TEST_CASE("match flow: a goal taken back leaves the chart; shots are marked") {
+  MatchFlow f;
+  f.set_bin(20);
+  f.shot(1, 0.3f);
+  const float before = f.snapshot().threat[0][20];
+  f.goal(1);
+  f.goal(2);
+  REQUIRE(f.snapshot().goal_n == 2);
+  f.undo_goal(1);
+  REQUIRE(f.snapshot().goal_n == 1);
+  REQUIRE(f.snapshot().goals[0].team == 2);
+  REQUIRE(std::fabs(f.snapshot().threat[0][20] - before) < 1e-5f);
+  f.undo_goal(1);  // none left for A: nothing happens
+  REQUIRE(f.snapshot().goal_n == 1);
+  REQUIRE(f.snapshot().shot_n == 1);
+  REQUIRE(f.snapshot().shots[0].xg == 30);
+  f.high_win(2);
+  REQUIRE(f.snapshot().threat[1][20] == kFlowGoal + kFlowHighWin);
+}
+
+TEST_CASE("flow_curve: a wave in -1..1 that a goal does not flatten") {
+  FlowSnapshot s;
+  for (int b = 0; b < 60; ++b) {
+    s.threat[0][b] = b < 30 ? 1.f : 0.3f;  // A on top, then B
+    s.threat[1][b] = b < 30 ? 0.3f : 1.f;
+  }
+  s.threat[0][10] += 12.f;  // a goal and a big chance in one minute
+  float c[60];
+  flow_curve(s, c, 60);
+  for (float v : c) REQUIRE(std::fabs(v) <= 1.f);
+  REQUIRE(c[20] > 0.4f);   // ordinary pressure still reads clearly
+  REQUIRE(c[45] < -0.4f);
+  REQUIRE(c[10] > c[20]);  // the spike tops out above it
+  REQUIRE(c[9] > c[20]);   // and spreads into its neighbours
+  float z[5];
+  flow_curve(FlowSnapshot{}, z, 5);
+  for (float v : z) REQUIRE(v == 0.f);
+}
+
+TEST_CASE("provider_backs: a stream behind or ahead of the provider") {
+  ProviderScore p;
+  REQUIRE(provider_backs(p, 0, 0, 1, -1) == 0);  // no provider score: no view
+  p.state = 2;
+  p.score[0] = 1;
+  p.score[1] = 0;
+  REQUIRE(provider_backs(p, 0, 0, 1, -1) == 1);   // it has the goal
+  REQUIRE(provider_backs(p, 1, 0, 1, -1) == -1);  // it does not (yet)
+  p.score[0] = 2;
+  REQUIRE(provider_backs(p, 0, 0, 1, -1) == 1);   // stream behind: the provider is further on
+  REQUIRE(provider_backs(p, 0, -1, 0, -1) == 1);  // first read below it
+  REQUIRE(provider_backs(p, 0, 2, 1, -1) == -1);  // taken back, but the provider still has it
+  p.score[0] = 1;
+  REQUIRE(provider_backs(p, 0, 2, 1, -1) == 1);   // ... and once it drops it too
+  REQUIRE(provider_backs(p, 0, 1, 1, -1) == 0);   // no change
+}
+
+TEST_CASE("events: a goal taken back takes off the shot added for it") {
+  Sim s;
+  // Team A has the ball 15 m out, then the scorebug shows a goal with no shot seen.
+  for (int k = 0; k < 10; ++k) s.frame(37.f, 2.f, 9, 1);
+  const TeamStats before = s.d.team_stats();
+  const float r9 = s.d.track(9) ? s.d.track(9)->rating : 0.f;
+  Event e;
+  REQUIRE(s.d.goal_shot(s.t + 2.f, 1, &e, s.p) == 1);
+  REQUIRE(s.d.team_stats().shots[0] == before.shots[0] + 1);
+  REQUIRE(s.d.team_stats().xg[0] > before.xg[0]);
+  REQUIRE(s.d.take_back_goal(1));
+  REQUIRE(s.d.team_stats().shots[0] == before.shots[0]);
+  REQUIRE(std::fabs(s.d.team_stats().xg[0] - before.xg[0]) < 1e-5f);
+  REQUIRE(std::fabs(s.d.track(9)->rating - r9) < 1e-5f);
+  REQUIRE(s.d.track(9)->shots == 0);
+  REQUIRE_FALSE(s.d.take_back_goal(1));  // nothing left to take back
+
+  // A goal from a seen shot: only the goal's rating comes off; the shot stays.
+  s.fly(37.f, 2.f, 52.f, 0.5f, 20.f);
+  for (int k = 0; k < 3; ++k) s.frame(52.f, 0.5f, 1, 2);
+  REQUIRE(s.d.team_stats().shots[0] == before.shots[0] + 1);
+  const float shot_r = s.d.track(9)->rating;
+  s.d.goal(s.t + 1.f, s.p, 0.f, 1);
+  REQUIRE(s.d.track(9)->rating > shot_r + 0.9f);
+  REQUIRE_FALSE(s.d.take_back_goal(1));
+  REQUIRE(std::fabs(s.d.track(9)->rating - shot_r) < 1e-5f);
+  REQUIRE(s.d.team_stats().shots[0] == before.shots[0] + 1);
+
+  // The chart: the added shot's mark and threat go with it.
+  MatchFlow f;
+  f.set_bin(5);
+  f.shot(1, 0.2f);
+  f.shot(1, 0.5f);
+  f.undo_shot(1);
+  REQUIRE(f.snapshot().shot_n == 1);
+  REQUIRE(f.snapshot().shots[0].xg == 20);
+  REQUIRE(std::fabs(f.snapshot().threat[0][5] - (kFlowShotBase + kFlowShotXg * 0.2f)) < 1e-5f);
+}
+
+TEST_CASE("card_caption: Red Card / Yellow Card as words, nothing else") {
+  REQUIRE(card_caption("RED CARD  B. Saka") == kCardRed);
+  REQUIRE(card_caption("Yellow Card 34' Martinez") == kCardYellow);
+  REQUIRE(card_caption("REDCARD SAKA") == kCardRed);
+  REQUIRE(card_caption("second yellow - Yoro") == kCardRed);
+  REQUIRE(card_caption("yellow card ... red card") == kCardRed);  // a red wins
+  REQUIRE(card_caption("ARS 1 - 0 TOT 23:10") == 0);
+  REQUIRE(card_caption("Fred Cardoso") == 0);           // not whole words
+  REQUIRE(card_caption("RED ARMY CARDIFF") == 0);
+  REQUIRE(card_caption("Yellow") == 0);                 // no "card"
+  REQUIRE(card_caption("") == 0);
+
+  // The player named in the caption gets it (Services::caption_card).
+  MatchInfo m;
+  m.teams_ok = 1;
+  PlayerInfo& p = m.team[1].squad[m.team[1].n++];
+  std::snprintf(p.name, sizeof(p.name), "Lisandro Martinez");
+  p.starter = 1;
+  int side = -1, idx = -1;
+  REQUIRE(find_player("YELLOW CARD  MARTINEZ", m, side, idx));
+  REQUIRE(side == 1);
+  REQUIRE(idx == 0);
 }

@@ -360,6 +360,7 @@ void Pipeline::update_possession(FrameSlot& slot) {
         push_feed(FeedKind::KeyPass, t, events_.last_key_xg());
       }
       if (after.recoveries[t - 1] != before.recoveries[t - 1]) push_feed(FeedKind::Turnover, t);
+      if (after.high_rec[t - 1] != before.high_rec[t - 1]) flow_.high_win(t);
     }
     update_flow(slot, cfg, dt, f.holder ? f.team : 0, have, bx, by);
   }
@@ -1257,7 +1258,7 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
         flow_.set_bin(flow_bin());
         Event added{};
         if (shot) {
-          events_.goal(play_t_s_, ep, lag);
+          events_.goal(play_t_s_, ep, lag, e.team);
         } else if (events_.goal_shot(play_t_s_, e.team, &added, ep, kind, lag)) {
           // No shot was seen: one is added where the team last had the ball.
           log_event(added);
@@ -1271,6 +1272,18 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
         flow_dirty_ = true;
         push_feed(FeedKind::Goal, e.team);
         ocr_fast_until_ = last_track_t_ns_ + 40000000000LL;  // the scorer's caption
+      }
+      // The score went back down (a misread, or a goal ruled out): its mark
+      // leaves the momentum chart.
+      if (last_score_[s] >= 0 && sc >= 0 && sc < last_score_[s]) {
+        const auto team = static_cast<std::uint8_t>(s + 1);
+        for (int k = sc; k < last_score_[s]; ++k) {
+          flow_.undo_goal(team);
+          // A shot added for it (none was seen) goes too, with its xG.
+          if (events_.take_back_goal(team)) flow_.undo_shot(team);
+        }
+        flow_dirty_ = true;
+        log_line(std::string("goal taken back: ") + match_.team[s].code + " momentum mark and added shot removed");
       }
       if (sc >= 0) last_score_[s] = sc;
     }
@@ -1300,19 +1313,6 @@ void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
     }
   }
   for (int k = 0; k < 4; ++k) slot.bug_roi[k] = static_cast<std::int16_t>(roi ? roi[k] : 0);
-  // Card icons on the found bug, every 4th frame in play (the bug is up then,
-  // and the picture moves, so nothing in it stays put).
-  if (cfg.bug_cards && slot.bug_roi[2] > 0 && !play_dead_ && (++card_tick_ & 3) == 0) {
-    card_watch_.set(slot.bug_roi, match_.score_box);
-    if (card_watch_.frame(slot.bgra.get(), W, H, static_cast<int>(slot.stride), vt, 2000000000LL)) {
-      for (int s = 0; s < 2; ++s)
-        for (int c = 1; c <= 2; ++c)
-          bug_cards_[s][c - 1].store(static_cast<std::uint8_t>(card_watch_.count(s, c)), std::memory_order_relaxed);
-      log_line("scorebug card icons: home " + std::to_string(card_watch_.count(0, 1)) + "Y " +
-               std::to_string(card_watch_.count(0, 2)) + "R, away " + std::to_string(card_watch_.count(1, 1)) + "Y " +
-               std::to_string(card_watch_.count(1, 2)) + "R");
-    }
-  }
   // Scorebugs sit top left: read that whole area, so a wrong or late box
   // never hides the score. The found box still masks the ball detector.
   std::int32_t area[4] = {0, 0, W * cfg.bug_area_w_pct / 100, H * cfg.bug_area_h_pct / 100};
@@ -1390,10 +1390,6 @@ void Pipeline::run_t3() {
         if (manual_roi_[2] <= 0) roi_finder_.reset();
       } else if (command.type == CmdType::SetHalf && (command.u8a == 1 || command.u8a == 2)) {
         set_half(command.u8a == 2);
-      } else if (command.type == CmdType::ClearBugCards) {
-        card_watch_.clear();
-        for (auto& s : bug_cards_)
-          for (auto& c : s) c.store(0, std::memory_order_relaxed);
       } else if (command.type == CmdType::TestReplay) {
         request_clip(play_t_s_ - kClipAfterS, nullptr, 2);
       } else if (command.type == CmdType::SetAnchor) {

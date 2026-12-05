@@ -199,6 +199,7 @@ void Services::fetch_summary(bool fresh) {
                  std::to_string(p.score[0]) + "-" + std::to_string(p.score[1]) + ", " + std::to_string(p.n) +
                  " scoring plays");
       prov_ = p;
+      m_.prov_state = p.state;
     }
   } catch (...) {
   }
@@ -224,7 +225,7 @@ void Services::merge_bookings(const espn::Bookings& b) {
   auto same = [](const char* a, const char* b) { return !a[0] || !b[0] || std::strcmp(a, b) == 0; };
   for (std::uint32_t i = 0; i < m_.card_n; ++i) {
     const CardInfo& c = m_.cards[i];
-    if (c.source != kSrcManual) continue;
+    if (c.source != kSrcManual && c.source != kSrcScorebug) continue;
     bool dup = false;
     for (std::size_t k = 0; k < b.cards.size() && k < kCardsMax && !dup; ++k)
       if (!used[k] && b.cards[k].side == c.side && b.cards[k].color == c.color && same(b.cards[k].name, c.name))
@@ -258,6 +259,48 @@ void Services::merge_bookings(const espn::Bookings& b) {
   m_.card_n = static_cast<std::uint32_t>(nc);
   m_.sub_n = static_cast<std::uint32_t>(ns);
   apply_bookings();
+}
+
+// A card caption the scorebug OCR read ("RED CARD  B. Saka"): the card goes to
+// the squad player it names, and only then. The caption stays up over several
+// reads, so a player's caption counts once in 2 minutes; a card the player
+// already has from about now (the provider's or the menu's) is the same one.
+// A yellow caption for a player booked earlier is his second: a red.
+void Services::caption_card(const char* text) {
+  std::uint8_t color = card_caption(text);
+  if (!color || !m_.teams_ok) return;
+  const std::int64_t now = now_s();
+  int side = 0, idx = 0;
+  if (!find_player(text, m_, side, idx)) {
+    if (now - caption_log_s_ > 30) log_line(std::string("card caption with no squad name: ") + text);
+    caption_log_s_ = now;
+    return;
+  }
+  if (caption_s_[side][idx] && now - caption_s_[side][idx] < 120) return;
+  caption_s_[side][idx] = now;
+  const PlayerInfo& p = m_.team[side].squad[idx];
+  const int min = minute_now();
+  bool booked = false;
+  for (std::uint32_t i = 0; i < m_.card_n; ++i) {
+    const CardInfo& c = m_.cards[i];
+    if (c.side != side || std::strcmp(c.name, p.name) != 0) continue;
+    if (c.color == kCardRed) return;  // already sent off
+    const bool same_time = !c.minute || !min || std::abs(static_cast<int>(c.minute) - min) <= 3;
+    if (c.color == color && same_time) return;  // this card, listed already
+    booked = booked || c.color == kCardYellow;
+  }
+  if (color == kCardYellow && booked) color = kCardRed;
+  if (m_.card_n >= static_cast<std::uint32_t>(kCardsMax)) return;
+  CardInfo& k = m_.cards[m_.card_n++];
+  k = {};
+  std::memcpy(k.name, p.name, sizeof(k.name));
+  k.id = manual_id_--;
+  k.side = static_cast<std::uint8_t>(side);
+  k.color = color;
+  k.minute = static_cast<std::uint8_t>(min);
+  k.source = kSrcScorebug;
+  apply_bookings();
+  log_line(std::string("card from the scorebug caption: ") + (color == kCardRed ? "red " : "yellow ") + p.name);
 }
 
 // Squad flags from the lists: the worst card each player has, who went off
@@ -465,6 +508,7 @@ void Services::provider_sync() {
 bool Services::on_read(const char* text, const std::vector<BugWord>& words, const OcrCrop& crop) {
   const std::int64_t t_ns = crop.t_ns;
   const int ox = crop.x0, oy = crop.y0;
+  if (pipe_.config().load().bug_card_text) caption_card(text);
   {
     int side = 0, idx = 0;
     if (find_player(text, m_, side, idx)) {
@@ -576,7 +620,30 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
   // The provider: a change it agrees with counts at once, one it rules out
   // needs more reads.
   const int prior = cfg.bug_provider ? provider_prior(prov_, cur[0], cur[1], rd[0], rd[1], m_.clock_ms) : 0;
-  const bool changed = score_vote_.add(cur[0], cur[1], rd[0], rd[1], cfg.bug_jump_reads, seen, prior);
+  bool changed = score_vote_.add(cur[0], cur[1], rd[0], rd[1], cfg.bug_jump_reads, seen, prior);
+  // With a provider for the fixture, a score change only counts once the
+  // provider backs it: held until then (the provider is polled every 10 s
+  // meanwhile, and the changed pixels keep asking for reads).
+  if (changed && cfg.bug_provider && m_.teams_ok && (prov_.state == 2 || prov_.state == 3)) {
+    bool backed = true;
+    for (int s = 0; s < 2; ++s)
+      if (provider_backs(prov_, s, cur[s], rd[s], m_.clock_ms) < 0) backed = false;
+    if (!backed) {
+      changed = false;
+      if (!score_held_)
+        log_line("score held: the scorebug shows " + std::to_string(rd[0]) + "-" + std::to_string(rd[1]) +
+                 ", the provider has " + std::to_string(prov_.score[0]) + "-" + std::to_string(prov_.score[1]));
+      status("score held until the provider agrees: " + std::string(m_.team[0].code) + " " + std::to_string(rd[0]) +
+             "-" + std::to_string(rd[1]) + " " + m_.team[1].code);
+      score_held_ = true;
+    }
+  }
+  if (changed) {
+    if (score_held_) log_line("score: the provider agrees now");
+    score_held_ = false;
+  } else if (rd[0] == cur[0] && rd[1] == cur[1]) {
+    score_held_ = false;  // the scorebug is back to the score on show
+  }
   if (score_vote_.pending()) pipe_.ocr_again();
   if (changed && prior) log_line(prior > 0 ? "score: the provider agrees" : "score: changed against the provider");
   // The score on show read again while its pixels say changed: after three
@@ -1068,9 +1135,12 @@ void Services::run() {
     // provider's live score, every 30 s in play).
     if (m_.event_id) {
       const bool live = prov_.state == 1 || prov_.state == 2;
-      const bool want = !m_.lineup_ok || (live && pipe_.config().load().bug_provider);
-      if (want && now_s() - last_poll_s_ >= (prov_.state == 2 ? 30 : 120)) {
-        fetch_summary(live);
+      const bool hold = score_held_;
+      const bool want = !m_.lineup_ok || (live && pipe_.config().load().bug_provider) || hold;
+      const int every = hold ? 10 : prov_.state == 2 ? 30 : 120;
+      if (want && now_s() - last_poll_s_ >= every) {
+        fetch_summary(live || hold);  // held: fresh, not the 2-minute cache
+        if (score_held_) pipe_.ocr_again();
         // The provider is ahead of the score on show: read now.
         if (prov_.state == 2 && m_.teams_ok)
           for (int s = 0; s < 2; ++s)

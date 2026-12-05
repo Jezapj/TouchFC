@@ -207,6 +207,10 @@ class EventDetector {
     std::swap(touch_[0], touch_[1]);
     std::swap(key_t_[0], key_t_[1]);
     std::swap(key_open_xg_[0], key_open_xg_[1]);
+    std::swap(credit_[0], credit_[1]);
+    std::swap(credit_n_[0], credit_n_[1]);
+    for (auto& side : credit_)
+      for (GoalCredit& c : side) flip(c.team);
   }
   const TrackStats* track(std::uint16_t id) const noexcept {
     for (const auto& t : tracks_)
@@ -230,11 +234,37 @@ class EventDetector {
   // A goal on the scorebug credits the last shot within 45 s (the bug changes
   // well after the ball goes in); lag_s more when the goal came late (the
   // provider's, taken once the clock was past it).
-  void goal(float t_s, const EventParams& p, float lag_s = 0.f) noexcept {
+  // team: the scoring team, so a goal taken back undoes this one (0: not kept).
+  void goal(float t_s, const EventParams& p, float lag_s = 0.f, std::uint8_t team = 0) noexcept {
+    GoalCredit c;
+    c.team = team;
     if (last_shot_track_ && t_s - last_shot_t_ < 45.f + lag_s) {
       rate(last_shot_track_, last_shot_team_, p.rating_goal);
+      c.track = last_shot_track_;
+      c.team = last_shot_team_;
+      c.rating = p.rating_goal;
       last_shot_track_ = 0;
     }
+    push_credit(c);
+  }
+
+  // The scorebug took team's newest goal back (a misread, or ruled out):
+  // what it added comes off: the goal's rating, and a shot added for it with
+  // its xG and key pass (the key pass xG it replaced comes back). True when
+  // a shot was added (the caller takes its mark off the chart too).
+  bool take_back_goal(std::uint8_t team) noexcept {
+    const int ti = team - 1;
+    if (ti < 0 || ti > 1 || credit_n_[ti] == 0) return false;
+    const GoalCredit c = credit_[ti][--credit_n_[ti]];
+    if (c.track && c.rating != 0.f) rate(c.track, team, -c.rating);
+    if (!c.added) return false;
+    if (stats_.shots[ti]) --stats_.shots[ti];
+    stats_.xg[ti] = std::fmax(0.f, stats_.xg[ti] - c.xg) + c.key_xg;
+    if (c.key && stats_.key_passes[ti]) --stats_.key_passes[ti];
+    if (c.track)
+      if (TrackStats* ts = slot(c.track, team))
+        if (ts->shots) --ts->shots;
+    return true;
   }
 
   // A goal on the scorebug with no shot seen: one is added from where the
@@ -247,7 +277,13 @@ class EventDetector {
   int goal_shot(float t_s, std::uint8_t team, Event* out, const EventParams& p, std::uint8_t kind = 0,
                 float lag_s = 0.f) noexcept {
     const int team_i = team - 1;
-    if (team_i < 0 || team_i > 1 || kind == kGoalOwn) return 0;
+    if (team_i < 0 || team_i > 1) return 0;
+    GoalCredit cr;
+    cr.team = team;
+    if (kind == kGoalOwn) {
+      push_credit(cr);
+      return 0;
+    }
     const float gx = dir_of(team, p) >= 0 ? 52.5f : -52.5f;
     const float tg = t_s - lag_s;
     const Touch& k = touch_[team_i];
@@ -257,6 +293,7 @@ class EventDetector {
     const float x = seen ? k.x : (gx > 0.f ? gx - out_m : gx + out_m), y = seen ? k.y : 0.f;
     const float t = seen ? k.t : tg;
     ++stats_.shots[team_i];
+    cr.key_xg = key_open_xg_[team_i];
     shot_takes_key_xg(team_i);
     last_shot_xg_ = kind == kGoalPenalty    ? kPenaltyXg
                     : kind == kGoalFreeKick ? kFreeKickXg
@@ -266,9 +303,16 @@ class EventDetector {
     if (seen) {
       if (TrackStats* ts = slot(k.track, team)) ++ts->shots;
       rate(k.track, team, p.rating_shot + p.rating_goal);
+      cr.track = k.track;
+      cr.rating = p.rating_shot + p.rating_goal;
     }
+    const std::uint32_t keys = stats_.key_passes[team_i];
     if (last_ok_team_ == team && !last_ok_counted_ && t >= last_ok_t_ && t - last_ok_t_ <= p.key_pass_window_s)
       count_key_pass(team_i, gx, t, p, true);
+    cr.added = 1;
+    cr.key = stats_.key_passes[team_i] != keys ? 1 : 0;
+    cr.xg = last_shot_xg_;
+    push_credit(cr);
     Event& e = out[0];
     e = {};
     e.type = EventType::Shot;
@@ -586,6 +630,29 @@ class EventDetector {
     e.match_ms_start = static_cast<std::int32_t>(rel_t_ * 1000.f);
     e.match_ms_end = static_cast<std::int32_t>(t * 1000.f);
     return 1;
+  }
+
+  // What one goal added, per scoring team, newest last.
+  struct GoalCredit {
+    std::uint16_t track = 0;  // credited player, 0 none
+    std::uint8_t team = 0;
+    std::uint8_t added = 0;   // a shot was added for it (no shot seen)
+    std::uint8_t key = 0;     // ... and a key pass with it
+    float xg = 0.f;           // that shot's xG
+    float key_xg = 0.f;       // key pass xG the added shot took off
+    float rating = 0.f;       // rating given to track
+  };
+  static constexpr int kCredits = 16;
+  GoalCredit credit_[2][kCredits]{};
+  int credit_n_[2]{};
+  void push_credit(const GoalCredit& c) noexcept {
+    const int ti = c.team - 1;
+    if (ti < 0 || ti > 1) return;
+    if (credit_n_[ti] == kCredits) {  // the oldest goal can no longer be taken back
+      for (int k = 1; k < kCredits; ++k) credit_[ti][k - 1] = credit_[ti][k];
+      --credit_n_[ti];
+    }
+    credit_[ti][credit_n_[ti]++] = c;
   }
 
   static constexpr float kHoldMissS = 0.4f;

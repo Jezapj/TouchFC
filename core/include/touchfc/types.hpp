@@ -108,8 +108,7 @@ enum class CmdType : std::uint8_t {
   TestReplay,      // mini replay of the last 5.5 s
   SwapTeams,       // A <-> B: seeds, tracks, stats and attack direction
   AutoTeams,       // forget clicks; find kits and direction again
-  SetHalf,         // u8a = 1 or 2: the half being played (2 swaps ends)
-  ClearBugCards    // forget the scorebug's card icons; what is on it now is the new baseline
+  SetHalf          // u8a = 1 or 2: the half being played (2 swaps ends)
 };
 
 struct UiCommand {
@@ -232,7 +231,7 @@ struct Config {
   std::uint8_t bug_provider = 1;     // the provider's live or final score steers the score vote
   std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
   std::uint8_t replay_fps = 50;      // mini replay thumbnails a second (kReplayFpsMin..kReplayFpsMax)
-  std::uint8_t bug_cards = 1;        // card icons that appear on the scorebug count as cards (CardWatch)
+  std::uint8_t bug_card_text = 1;    // a "Red Card" / "Yellow Card" caption read by the scorebug OCR adds that card
   std::uint8_t pad_end[3]{};         // explicit: no implicit padding (SeqLock copies the bytes)
 };
 

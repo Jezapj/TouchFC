@@ -72,6 +72,9 @@ class Services {
   void resolve_goals();
   void merge_bookings(const espn::Bookings& b);
   void apply_bookings();
+  void caption_card(const char* text);
+  std::int64_t caption_s_[2][kSquadMax]{};  // when each player's card caption was last taken
+  std::int64_t caption_log_s_ = 0;
   std::uint8_t minute_now() const;
   std::uint32_t manual_id_ = 0xffffffffu;  // manual cards and subs count down from here
   void save_clip(const ClipBuffer& clip, int keep);
@@ -126,6 +129,7 @@ class Services {
   ScoreVote score_vote_;
   MatchClock clock_;
   int px_agree_n_ = 0;  // reads of the score on show while its pixels say changed
+  bool score_held_ = false;  // the scorebug shows a score the provider does not back yet
   GlyphBank glyphs_[2];  // per side: this broadcast's score glyphs
   ProviderScore prov_;   // the provider's live or final score for the fixture
   std::int64_t prov_ahead_s_ = -1;  // since when the provider has been ahead of the score on show
