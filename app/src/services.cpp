@@ -8,13 +8,16 @@
 #include "text_det.hpp"
 #include "text_rec.hpp"
 
+#include "touchfc/goal_api.hpp"
 #include "touchfc/leagues.hpp"
 #include "touchfc/scorebug.hpp"
 
 #include <winrt/base.h>
 
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -44,6 +47,25 @@ std::string shift_day(const std::string& yyyymmdd, int days) {
   return buf;
 }
 
+// YYYYMMDD to YYYY-MM-DD.
+std::string iso_day(const std::string& d) {
+  return d.size() == 8 ? d.substr(0, 4) + "-" + d.substr(4, 2) + "-" + d.substr(6, 2) : d;
+}
+
+std::string url_enc(const std::string& s) {
+  std::string out;
+  char buf[4];
+  for (const char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.') {
+      out += c;
+    } else {
+      std::snprintf(buf, sizeof(buf), "%%%02X", static_cast<unsigned char>(c));
+      out += buf;
+    }
+  }
+  return out;
+}
+
 std::int64_t now_s() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch())
       .count();
@@ -51,7 +73,8 @@ std::int64_t now_s() {
 
 }  // namespace
 
-Services::Services(Pipeline& pipe) : pipe_(pipe), date_(today()) {}
+Services::Services(Pipeline& pipe, DataProvider provider, std::string api_key)
+    : pipe_(pipe), provider_(provider), api_key_(std::move(api_key)), date_(today()) {}
 
 Services::~Services() { stop(); }
 
@@ -102,7 +125,9 @@ void Services::load_teams() {
     league = league_;
   }
   std::vector<espn::TeamEntry> list;
-  if (cached_get(espn::url_teams(league.c_str()), "espn/" + league + "_teams", 7 * 86400, body, err)) {
+  if (provider_ == DataProvider::GoalApi) {
+    list = fetch_teams(league);
+  } else if (cached_get(espn::url_teams(league.c_str()), "espn/" + league + "_teams", 7 * 86400, body, err)) {
     try {
       list = espn::parse_teams(body);
     } catch (...) {
@@ -112,8 +137,12 @@ void Services::load_teams() {
     std::lock_guard<std::mutex> lock(mu_);
     teams_ = list;
   }
-  status(list.empty() ? "no team list for " + league + (err.empty() ? "" : ": " + err)
-                      : std::to_string(list.size()) + " teams in " + league);
+  if (provider_ == DataProvider::GoalApi && api_key_.empty())
+    status("GOAL API: no API key (set it on the start screen)");
+  else
+    status(list.empty() ? "no team list for " + league + (err.empty() ? "" : ": " + err)
+                        : std::to_string(list.size()) + " teams in " + league +
+                              (provider_ == DataProvider::GoalApi ? " (GOAL API)" : ""));
 }
 
 // Fixture, colours and form from the scoreboard (the date, then a day either
@@ -125,20 +154,11 @@ void Services::identify(std::uint32_t home, std::uint32_t away, MatchSource src)
   std::snprintf(m.date, sizeof(m.date), "%s", date_.c_str());
   m.source = src;
   std::memcpy(m.roi, m_.roi, sizeof(m.roi));
-  bool found = false;
-  for (const int d : {0, -1, 1}) {
-    const std::string day = shift_day(date_, d);
-    std::string body, err;
-    if (!cached_get(espn::url_scoreboard(league.c_str(), day.c_str()), "espn/" + league + "_sb_" + day, 600, body,
-                    err))
-      continue;
-    try {
-      found = espn::parse_scoreboard(body, home, away, m);
-    } catch (...) {
-      found = false;
-    }
-    if (found) break;
-  }
+  gfix_.clear();
+  g_stats_done_ = false;
+  g_raw_card_ = g_raw_sub_ = false;
+  g_events_s_ = 0;
+  const bool found = fetch_fixture(league, home, away, m, true);
   if (!found) {
     // No fixture that day: names and codes from the team list, no lineup.
     for (const auto& t : teams()) {
@@ -157,9 +177,26 @@ void Services::identify(std::uint32_t home, std::uint32_t away, MatchSource src)
   status(found ? std::string("fixture ") + m_.team[0].code + " v " + m_.team[1].code
                : "no fixture on " + date_ + "; teams set, no lineup");
   if (found) fetch_summary(false);
+  fetch_rosters();
+  dirty_ = true;
+}
+
+// Season stats and availability per team (merged into the lineup once out).
+void Services::fetch_rosters() {
+  const std::string league = this->league();
   for (int s = 0; s < 2; ++s) {
     if (!m_.team[s].provider_id) continue;
     std::string body, err;
+    if (provider_ == DataProvider::GoalApi) {
+      const std::string& k = goal_key(m_.team[s].provider_id);
+      if (k.empty() || !goal_get("/teams/" + k + "/players?limit=100", "players_" + k + "_" + date_, 12 * 3600, body, err))
+        continue;
+      try {
+        goalapi::parse_players(body, m_.team[s]);
+      } catch (...) {
+      }
+      continue;
+    }
     const std::string key = "espn/" + league + "_roster_" + std::to_string(m_.team[s].provider_id) + "_" + date_;
     if (!cached_get(espn::url_roster(league.c_str(), m_.team[s].provider_id), key, 12 * 3600, body, err)) continue;
     try {
@@ -167,13 +204,271 @@ void Services::identify(std::uint32_t home, std::uint32_t away, MatchSource src)
     } catch (...) {
     }
   }
-  dirty_ = true;
+  apply_bookings();
+}
+
+// ---- Provider-neutral fetches ----
+
+const std::string& Services::goal_key(std::uint32_t id) const {
+  static const std::string none;
+  const auto it = gkeys_.find(id);
+  return it == gkeys_.end() ? none : it->second;
+}
+
+std::vector<espn::TeamEntry> Services::fetch_teams(const std::string& league) {
+  std::vector<espn::TeamEntry> list;
+  std::string body, err;
+  if (provider_ == DataProvider::GoalApi) {
+    const std::string id = goal_league(league);
+    if (id.empty() || !goal_get("/leagues/" + id + "/teams?limit=100", "teams_" + id, 7 * 86400, body, err)) return list;
+    try {
+      list = goalapi::parse_teams(body);
+    } catch (...) {
+    }
+    for (const auto& t : list) gkeys_[t.id] = t.key;
+    return list;
+  }
+  if (!cached_get(espn::url_teams(league.c_str()), "espn/" + league + "_teams", 7 * 86400, body, err)) return list;
+  try {
+    list = espn::parse_teams(body);
+  } catch (...) {
+  }
+  return list;
+}
+
+// The fixture between two teams on the date or a day either side: ids,
+// names, codes (and for ESPN colours and form). keep: it becomes m_'s fixture
+// (GOAL API: its id string, and form from each team's results).
+bool Services::fetch_fixture(const std::string& league, std::uint32_t home, std::uint32_t away, MatchInfo& m,
+                             bool keep) {
+  if (provider_ == DataProvider::GoalApi) {
+    const std::string hk = goal_key(home), ak = goal_key(away);
+    if (hk.empty() || ak.empty()) return false;
+    std::string body, err, fix;
+    const std::string from = iso_day(shift_day(date_, -1)), to = iso_day(shift_day(date_, 1));
+    if (!goal_get("/fixtures?teamId=" + hk + "&from=" + from + "&to=" + to + "&limit=50", "fx_" + hk + "_" + date_, 600,
+                  body, err))
+      return false;
+    bool found = false;
+    try {
+      found = goalapi::find_fixture(body, hk, ak, m, fix);
+    } catch (...) {
+    }
+    if (!found) {
+      // The documented filter may differ: the team's own fixtures list.
+      if (!goal_get("/teams/" + hk + "/fixtures?from=" + from + "&to=" + to + "&limit=50", "tfx_" + hk + "_" + date_, 600,
+                    body, err))
+        return false;
+      try {
+        found = goalapi::find_fixture(body, hk, ak, m, fix);
+      } catch (...) {
+      }
+    }
+    if (!found) return false;
+    if (keep) {
+      gfix_ = fix;
+      for (TeamInfo& t : m.team) {
+        const std::string& k = goal_key(t.provider_id);
+        if (k.empty() || !goal_get("/teams/" + k + "/results?limit=10", "res_" + k + "_" + date_, 12 * 3600, body, err))
+          continue;
+        try {
+          const std::string form = goalapi::parse_form(body, k);
+          std::snprintf(t.form, sizeof(t.form), "%s", form.c_str());
+        } catch (...) {
+        }
+      }
+    }
+    return true;
+  }
+  for (const int d : {0, -1, 1}) {
+    const std::string day = shift_day(date_, d);
+    std::string body, err;
+    if (!cached_get(espn::url_scoreboard(league.c_str(), day.c_str()), "espn/" + league + "_sb_" + day, 600, body,
+                    err))
+      continue;
+    try {
+      if (espn::parse_scoreboard(body, home, away, m)) return true;
+    } catch (...) {
+    }
+  }
+  return false;
+}
+
+// The provider's scoring plays now, in match order (fresh).
+std::vector<GoalInfo> Services::fetch_plays() {
+  std::vector<GoalInfo> plays;
+  std::string body, err;
+  if (provider_ == DataProvider::GoalApi) {
+    if (gfix_.empty() || !goal_get("/fixtures/" + gfix_ + "/events", "ev_" + gfix_, 0, body, err)) return plays;
+    try {
+      plays = goalapi::parse_events(body, m_).goals;
+    } catch (...) {
+    }
+    return plays;
+  }
+  const std::string key = std::string("espn/") + m_.league + "_sum_" + std::to_string(m_.event_id);
+  if (!cached_get(espn::url_summary(m_.league, m_.event_id), key, 0, body, err)) return plays;
+  try {
+    plays = espn::parse_goals(body, m_);
+  } catch (...) {
+  }
+  return plays;
+}
+
+// data/team_codes.json: {league: {code: provider team id}}. GOAL API ids are
+// strings (hashed here).
+std::uint32_t Services::override_id(const std::string& league, const char* code) {
+  const auto lg = overrides_.find(league);
+  if (lg == overrides_.end() || !lg->is_object()) return 0;
+  const auto it = lg->find(code);
+  if (it == lg->end() || !it->is_string()) return 0;
+  const std::string v = it->get<std::string>();
+  if (provider_ == DataProvider::GoalApi) {
+    const std::uint32_t id = goalapi::hash_id(v);
+    gkeys_[id] = v;
+    return id;
+  }
+  return static_cast<std::uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+}
+
+// ---- GOAL API ----
+
+bool Services::goal_get(const std::string& path, const std::string& key, int max_age_s, std::string& body,
+                        std::string& err) {
+  if (api_key_.empty()) {
+    err = "no GOAL API key";
+    return false;
+  }
+  const bool ok = cached_get(goalapi::kBase + path, "goalapi/" + key, max_age_s, body, err, api_key_);
+  if (!ok) log_line("GOAL API " + path + ": " + err);
+  goal_rate_log();
+  return ok;
+}
+
+void Services::goal_rate_log() {
+  const int left = http_rate_remaining();
+  if (left < 0) return;
+  if (g_rate_logged_ < 0 || left > g_rate_logged_ || g_rate_logged_ - left >= 50 || (left < 50 && left != g_rate_logged_)) {
+    g_rate_logged_ = left;
+    const int lim = http_rate_limit();
+    log_line("GOAL API: " + std::to_string(left) + " requests left" + (lim > 0 ? " of " + std::to_string(lim) : ""));
+  }
+}
+
+// Our league slug to a GOAL API league id: searched by name (cached a month),
+// the accepted name and country deciding.
+std::string Services::goal_league(const std::string& slug) {
+  const auto it = gleague_.find(slug);
+  if (it != gleague_.end()) return it->second;
+  const goalapi::LeagueHint* h = goalapi::league_hint(slug);
+  std::string id;
+  if (h) {
+    for (const char* term : h->search) {
+      if (!term) break;
+      std::string body, err;
+      if (!goal_get("/leagues?search=" + url_enc(term) + "&limit=100", "leagues_" + goalapi::detail::norm(term),
+                    30 * 86400, body, err))
+        continue;
+      std::vector<goalapi::LeagueEntry> list;
+      try {
+        list = goalapi::parse_leagues(body);
+      } catch (...) {
+      }
+      id = goalapi::pick_league(list, *h);
+      if (!id.empty()) break;
+      std::string seen;
+      for (std::size_t k = 0; k < list.size() && k < 6; ++k) seen += (k ? ", " : "") + list[k].name + " (" + list[k].country + ")";
+      log_line("GOAL API: no league fits " + slug + " in a search for \"" + term + "\"" + (seen.empty() ? "" : ": " + seen));
+    }
+  }
+  if (!id.empty()) log_line("GOAL API: " + slug + " is league " + id);
+  gleague_[slug] = id;
+  return id;
+}
+
+// The fixture, lineups, events and (when final) team stats. Each call is one
+// request against the plan's allowance, so: lineups until out, the fixture
+// each poll, events when the score or state moved or a minute passed.
+void Services::goal_summary(bool fresh) {
+  if (gfix_.empty()) return;
+  last_poll_s_ = now_s();
+  std::string body, err;
+  const bool had = m_.lineup_ok;
+  if (!m_.lineup_ok && goal_get("/fixtures/" + gfix_ + "/lineups", "lu_" + gfix_, fresh ? 0 : 120, body, err)) {
+    try {
+      goalapi::parse_lineups(body, m_);
+    } catch (...) {
+      status("lineups: unexpected JSON");
+    }
+    if (m_.lineup_ok && !had) {
+      status("lineups loaded");
+      fetch_rosters();  // season stats onto the lineup players (cached)
+    }
+  }
+  ProviderScore p;
+  const int fix_age = fresh ? 0 : prov_.state == 3 ? -1 : 120;
+  if (!goal_get("/fixtures/" + gfix_, "fix_" + gfix_, fix_age, body, err)) {
+    status("fixture: " + err);
+    return;
+  }
+  try {
+    if (!goalapi::parse_fixture(body, m_, p)) return;
+  } catch (...) {
+    status("fixture: unexpected JSON");
+    return;
+  }
+  if (p.state >= 2) {
+    const bool moved = p.state != prov_.state || p.score[0] != prov_.score[0] || p.score[1] != prov_.score[1];
+    // Events every 90 s on a free-size plan, every 30 s on a big one. Polls
+    // land on the score ticks (60 s / 20 s), so a slot is due half a tick
+    // early and the next one is booked from the slot: 60, 120, 60... = 90.
+    const bool big = http_rate_limit() >= 5000;
+    const std::int64_t ev_every = big ? 30 : 90, slack = big ? 12 : 35;  // slack: a bit over half a tick
+    const std::int64_t since = now_s() - g_events_s_;
+    const bool need = moved || since >= ev_every - slack;
+    if (goal_get("/fixtures/" + gfix_ + "/events", "ev_" + gfix_, need ? 0 : -1, body, err)) {
+      if (need) g_events_s_ = moved || since >= 2 * ev_every ? now_s() : g_events_s_ + ev_every;
+      try {
+        const goalapi::Events ev = goalapi::parse_events(body, m_);
+        goalapi::add_plays(ev, p);
+        if (!ev.raw_card.empty() && !g_raw_card_) {
+          g_raw_card_ = true;
+          log_line("GOAL API first card row: " + ev.raw_card.substr(0, 400));
+        }
+        if (!ev.raw_sub.empty() && !g_raw_sub_) {
+          g_raw_sub_ = true;
+          log_line("GOAL API first substitution row: " + ev.raw_sub.substr(0, 400));
+        }
+        merge_bookings(ev.bookings);
+      } catch (...) {
+      }
+    }
+  }
+  if (p.state == 3 && !g_stats_done_ &&
+      goal_get("/fixtures/" + gfix_ + "/statistics", "st_" + gfix_, -1, body, err)) {
+    g_stats_done_ = true;
+    try {
+      goalapi::parse_statistics(body, m_);
+    } catch (...) {
+    }
+  }
+  if (p.state != prov_.state || p.score[0] != prov_.score[0] || p.score[1] != prov_.score[1])
+    log_line("provider: " + std::string(p.state == 2 ? "in play " : p.state == 3 ? "final " : "not started ") +
+             std::to_string(p.score[0]) + "-" + std::to_string(p.score[1]) + ", " + std::to_string(p.n) +
+             " scoring plays (GOAL API)");
+  prov_ = p;
+  m_.prov_state = p.state;
+  apply_bookings();
 }
 
 // Lineups are posted 20 to 40 minutes before kick-off: polled until they
 // appear, then cached for good.
 void Services::fetch_summary(bool fresh) {
   if (!m_.event_id) return;
+  if (provider_ == DataProvider::GoalApi) {
+    goal_summary(fresh);
+    return;
+  }
   std::string body, err;
   const std::string key = std::string("espn/") + m_.league + "_sum_" + std::to_string(m_.event_id);
   // Kept for good once the lineups are out and the match is not in play.
@@ -391,14 +686,7 @@ void Services::resolve_goals() {
     if ((age < 30 && prov_.state != 3) || !m_.event_id || goal_tries_[i] >= 5 || now - goal_try_s_ < 30) continue;
     ++goal_tries_[i];
     goal_try_s_ = now;
-    std::string body, err;
-    const std::string key = std::string("espn/") + m_.league + "_sum_" + std::to_string(m_.event_id);
-    if (!cached_get(espn::url_summary(m_.league, m_.event_id), key, 0, body, err)) continue;
-    std::vector<GoalInfo> plays;
-    try {
-      plays = espn::parse_goals(body, m_);
-    } catch (...) {
-    }
+    const std::vector<GoalInfo> plays = fetch_plays();
     // Our list starts when the app did; the provider's at kick-off.
     const int total = std::max<int>(0, m_.team[0].score) + std::max<int>(0, m_.team[1].score);
     const int k = total - static_cast<int>(m_.goal_n) + static_cast<int>(i);
@@ -697,14 +985,8 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
     for (int i = 0; i < kLeagueN; ++i) {
       const std::string lg = kLeagues[i];
       if (lg == league) continue;
-      std::string body, err;
-      std::vector<espn::TeamEntry> list;
-      if (!cached_get(espn::url_teams(lg.c_str()), "espn/" + lg + "_teams", 7 * 86400, body, err)) continue;
-      try {
-        list = espn::parse_teams(body);
-      } catch (...) {
-        continue;
-      }
+      const std::vector<espn::TeamEntry> list = fetch_teams(lg);
+      if (list.empty()) continue;
       // Each side's candidates, best first; the first pair with a fixture on
       // the date wins, else the first pair of the first league that has one.
       std::uint32_t cand[2][4];
@@ -740,6 +1022,11 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
     ids[1] = found_ids[1];
   }
   identify(ids[0], ids[1], MatchSource::Scorebug);
+  // GOAL API has no team codes: the scorebug's are the ones it shows.
+  if (provider_ == DataProvider::GoalApi)
+    for (TeamInfo& t : m_.team)
+      for (int k = 0; k < 2; ++k)
+        if (t.provider_id == ids[k]) std::snprintf(t.code, sizeof(t.code), "%s", codes[k]);
   return true;
 }
 
@@ -748,12 +1035,7 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
 bool Services::resolve_codes(const std::string& league, const std::vector<espn::TeamEntry>& list,
                              const char* const codes[2], std::uint32_t ids[2], bool log) {
   for (int s = 0; s < 2; ++s) {
-    ids[s] = 0;
-    const auto lg = overrides_.find(league);
-    if (lg != overrides_.end() && lg->is_object()) {
-      const auto it = lg->find(codes[s]);
-      if (it != lg->end() && it->is_string()) ids[s] = static_cast<std::uint32_t>(std::stoul(it->get<std::string>()));
-    }
+    ids[s] = override_id(league, codes[s]);
     if (!ids[s])
       for (const auto& t : list)
         if (t.code == codes[s]) ids[s] = t.id;
@@ -786,11 +1068,7 @@ int Services::code_candidates(const std::string& league, const std::vector<espn:
   };
   for (const auto& t : list)
     if (t.id == known) add(known);
-  const auto lg = overrides_.find(league);
-  if (lg != overrides_.end() && lg->is_object()) {
-    const auto it = lg->find(code);
-    if (it != lg->end() && it->is_string()) add(static_cast<std::uint32_t>(std::stoul(it->get<std::string>())));
-  }
+  add(override_id(league, code));
   for (const auto& t : list)
     if (t.code == code) add(t.id);
   int best = 0, ties = 0;
@@ -806,19 +1084,8 @@ int Services::code_candidates(const std::string& league, const std::vector<espn:
 
 // A fixture between the two in the league on the date or a day either side.
 bool Services::has_fixture(const std::string& league, std::uint32_t home, std::uint32_t away) {
-  for (const int d : {0, -1, 1}) {
-    const std::string day = shift_day(date_, d);
-    std::string body, err;
-    if (!cached_get(espn::url_scoreboard(league.c_str(), day.c_str()), "espn/" + league + "_sb_" + day, 600, body,
-                    err))
-      continue;
-    MatchInfo m{};
-    try {
-      if (espn::parse_scoreboard(body, home, away, m)) return true;
-    } catch (...) {
-    }
-  }
-  return false;
+  MatchInfo m{};
+  return fetch_fixture(league, home, away, m, false);
 }
 
 void Services::handle(const ServiceCmd& c) {
@@ -841,6 +1108,7 @@ void Services::handle(const ServiceCmd& c) {
       std::memcpy(m.roi, m_.roi, sizeof(m.roi));
       m_ = m;
       prov_ = {};
+      gfix_.clear();
       for (GlyphBank& g : glyphs_) g.clear();
       status("cleared");
       break;
@@ -1133,11 +1401,19 @@ void Services::run() {
     resolve_goals();
     // The summary: until the lineups are out, and while the match is on (the
     // provider's live score, every 30 s in play).
-    if (m_.event_id) {
+    if (m_.event_id && (provider_ != DataProvider::GoalApi || !gfix_.empty())) {
       const bool live = prov_.state == 1 || prov_.state == 2;
       const bool hold = score_held_;
       const bool want = !m_.lineup_ok || (live && pipe_.config().load().bug_provider) || hold;
-      const int every = hold ? 10 : prov_.state == 2 ? 30 : 120;
+      // GOAL API by the plan's daily allowance (its X-RateLimit-Limit): score
+      // every 60 s, about 200 requests a match at 1,000 a day (free); every
+      // 20 s, about 500 at 10,000 (pro).
+      const bool goal = provider_ == DataProvider::GoalApi;
+      const bool big = http_rate_limit() >= 5000;
+      int every = hold ? (goal ? (big ? 10 : 15) : 10) : prov_.state == 2 ? (goal ? (big ? 20 : 60) : 30) : 120;
+      // Nearly out for the day: every 2 minutes, so the match still ends with a score.
+      const int left = http_rate_remaining();
+      if (goal && left >= 0 && left < 50) every = std::max(every, 120);
       if (want && now_s() - last_poll_s_ >= every) {
         fetch_summary(live || hold);  // held: fresh, not the 2-minute cache
         if (score_held_) pipe_.ocr_again();

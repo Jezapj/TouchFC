@@ -36,6 +36,7 @@
 #include <iterator>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -154,6 +155,11 @@ class App {
   std::unique_ptr<Detector> make_detector();
   void load_presets();
   void draw_detector_pick();
+  void draw_provider_pick();
+  void load_provider();
+  bool provider_loaded_ = false;
+  int provider_ = 0;          // DataProvider: 0 ESPN, 1 GOAL API
+  char goal_key_[160]{};      // the GOAL API key, from GOAL_API_KEY
   std::unique_ptr<PitchModel> make_pitch();
   void imgui_begin(Binding& binding);
   void imgui_end(ID3D11RenderTargetView* rtv);
@@ -2493,6 +2499,68 @@ void App::draw_detector_pick() {
   }
 }
 
+// The data provider: profiles/provider.txt ("espn" or "goalapi"). The GOAL
+// API key only from the GOAL_API_KEY environment variable: the process's,
+// else the user's saved one (HKCU\Environment), so a key set with setx
+// works without a new login.
+constexpr const char* kProviderPick = "profiles/provider.txt";
+
+namespace {
+std::string goal_key_from_env() {
+  std::string key;
+  char* env = nullptr;
+  std::size_t len = 0;
+  if (_dupenv_s(&env, &len, "GOAL_API_KEY") == 0 && env) key = env;
+  std::free(env);
+  if (key.empty()) {
+    wchar_t buf[256]{};
+    DWORD size = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Environment", L"GOAL_API_KEY", RRF_RT_REG_SZ, nullptr, buf, &size) ==
+        ERROR_SUCCESS)
+      for (const wchar_t* c = buf; *c; ++c)
+        if (*c < 128) key += static_cast<char>(*c);
+  }
+  while (!key.empty() && static_cast<unsigned char>(key.back()) <= ' ') key.pop_back();
+  while (!key.empty() && static_cast<unsigned char>(key.front()) <= ' ') key.erase(key.begin());
+  return key;
+}
+}  // namespace
+
+void App::load_provider() {
+  if (!provider_loaded_) {
+    provider_loaded_ = true;
+    std::string pick;
+    std::ifstream in(kProviderPick);
+    in >> pick;
+    provider_ = pick == "goalapi" ? 1 : 0;
+  }
+  if (!goal_key_[0]) std::snprintf(goal_key_, sizeof(goal_key_), "%s", goal_key_from_env().c_str());
+}
+
+// Start screen: where fixtures, lineups, the provider's score and bookings
+// come from. Fixed for a session, like the model.
+void App::draw_provider_pick() {
+  load_provider();  // until a key is found, looked for again each frame
+  static const char* kNames[] = {"ESPN", "GOAL API"};
+  ImGui::SetNextItemWidth(-1);
+  if (ImGui::Combo("##provider", &provider_, kNames, 2)) {
+    std::error_code ec;
+    std::filesystem::create_directories("profiles", ec);
+    std::ofstream(kProviderPick) << (provider_ == 1 ? "goalapi" : "espn");
+  }
+  if (provider_ != 1) return;
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("API key");
+  ImGui::SameLine(110.f * dpi_);
+  if (goal_key_[0]) {
+    ImGui::TextDisabled("from GOAL_API_KEY (...%s)", goal_key_ + std::max<int>(0, static_cast<int>(std::strlen(goal_key_)) - 4));
+  } else {
+    ImGui::TextColored(ImVec4(1.f, 0.7f, 0.3f, 1.f), "set GOAL_API_KEY");
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("%s", "In PowerShell:  setx GOAL_API_KEY \"your-key\"\nTouchFC picks it up here, no restart needed.");
+  }
+}
+
 std::unique_ptr<PitchModel> App::make_pitch() {
   if (args_.keypoints_path.empty()) return nullptr;
   std::string error;
@@ -3125,7 +3193,13 @@ void App::write_validation() {
 }
 
 void App::start_services() {
-  services_ = std::make_unique<Services>(*pipe_);
+  load_provider();
+  std::string key = goal_key_;
+  while (!key.empty() && (key.back() == ' ' || key.back() == '\n' || key.back() == '\r')) key.pop_back();
+  while (!key.empty() && key.front() == ' ') key.erase(key.begin());
+  const DataProvider prov = provider_ == 1 ? DataProvider::GoalApi : DataProvider::Espn;
+  log_line(prov == DataProvider::GoalApi ? (key.empty() ? "data: GOAL API (no key)" : "data: GOAL API") : "data: ESPN");
+  services_ = std::make_unique<Services>(*pipe_, prov, key);
   services_->start();
   if (args_.match_spec.empty()) return;
   char league[24]{}, date[9]{};
@@ -3381,6 +3455,10 @@ void App::draw_start_card() {
   ImGui::TextUnformatted("Model");
   ImGui::SameLine(110.f * dpi_);
   draw_detector_pick();
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("Data");
+  ImGui::SameLine(110.f * dpi_);
+  draw_provider_pick();
 
   ImGui::Spacing();
   ImGui::BeginDisabled(selected_ == nullptr);

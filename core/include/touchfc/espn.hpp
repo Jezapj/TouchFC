@@ -73,6 +73,7 @@ struct TeamEntry {
   std::uint32_t id = 0;
   std::string code;
   std::string name;
+  std::string key;  // the provider's own id when it is not a number (GOAL API); id is then its hash
 };
 
 // League team list, for the manual search box and scorebug code mapping.

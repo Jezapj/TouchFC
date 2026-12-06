@@ -14,12 +14,17 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace touchfc {
 
 class Pipeline;
 struct OcrCrop;
+
+// Where fixtures, lineups, the provider's score and bookings come from. Fixed
+// for a session (picked on the start screen). ESPN goes once GOAL API is proven.
+enum class DataProvider : std::uint8_t { Espn = 0, GoalApi = 1 };
 
 struct ServiceCmd {
   enum class Kind : std::uint8_t { SetLeague, SetTeams, ClearTeams, Refresh, Sub, PlayLog, Card, UndoBooking };
@@ -52,7 +57,7 @@ class Jpeg;
 // UI through the pipeline's triple buffers; never waits on T1 to T3.
 class Services {
  public:
-  explicit Services(Pipeline& pipe);
+  explicit Services(Pipeline& pipe, DataProvider provider = DataProvider::Espn, std::string api_key = {});
   ~Services();
   Services(const Services&) = delete;
   Services& operator=(const Services&) = delete;
@@ -109,11 +114,32 @@ class Services {
   int code_candidates(const std::string& league, const std::vector<espn::TeamEntry>& list, const char* code,
                       std::uint32_t known, std::uint32_t out[4]);
   bool has_fixture(const std::string& league, std::uint32_t home, std::uint32_t away);
+  // Provider-neutral fetches (ESPN or GOAL API, by provider_).
+  std::vector<espn::TeamEntry> fetch_teams(const std::string& league);
+  bool fetch_fixture(const std::string& league, std::uint32_t home, std::uint32_t away, MatchInfo& m, bool keep);
+  void fetch_rosters();
+  std::vector<GoalInfo> fetch_plays();
+  std::uint32_t override_id(const std::string& league, const char* code);
+  // GOAL API.
+  bool goal_get(const std::string& path, const std::string& key, int max_age_s, std::string& body, std::string& err);
+  std::string goal_league(const std::string& slug);
+  void goal_summary(bool fresh);
+  void goal_rate_log();
+  const std::string& goal_key(std::uint32_t id) const;
   void publish();
   void serve_clips();
   void status(const std::string& s);
 
   Pipeline& pipe_;
+  DataProvider provider_ = DataProvider::Espn;
+  std::string api_key_;
+  std::unordered_map<std::uint32_t, std::string> gkeys_;   // team id hash -> GOAL API team id
+  std::unordered_map<std::string, std::string> gleague_;   // our slug -> GOAL API league id
+  std::string gfix_;                 // GOAL API fixture id of m_
+  std::int64_t g_events_s_ = 0;      // last events fetch
+  bool g_stats_done_ = false;        // final team stats read
+  bool g_raw_card_ = false, g_raw_sub_ = false;  // first raw rows logged
+  int g_rate_logged_ = -1;
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::mutex mu_;

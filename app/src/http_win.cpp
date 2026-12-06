@@ -4,7 +4,9 @@
 
 #include <winhttp.h>
 
+#include <atomic>
 #include <chrono>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,6 +24,16 @@ std::wstring widen(const std::string& s) {
   return w;
 }
 
+std::atomic<int> g_rate_remaining{-1}, g_rate_limit{-1};
+
+// A numeric response header, -1 when absent.
+int header_int(HINTERNET req, const wchar_t* name) {
+  wchar_t buf[64]{};
+  DWORD size = sizeof(buf);
+  if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, name, buf, &size, WINHTTP_NO_HEADER_INDEX)) return -1;
+  return static_cast<int>(std::wcstol(buf, nullptr, 10));
+}
+
 struct Handle {
   HINTERNET h = nullptr;
   ~Handle() {
@@ -31,7 +43,10 @@ struct Handle {
 
 }  // namespace
 
-bool http_get(const std::string& url, std::string& body, std::string& error) {
+int http_rate_remaining() { return g_rate_remaining.load(); }
+int http_rate_limit() { return g_rate_limit.load(); }
+
+bool http_get(const std::string& url, std::string& body, std::string& error, const std::string& bearer) {
   body.clear();
   const std::wstring wurl = widen(url);
   URL_COMPONENTS uc{};
@@ -62,7 +77,10 @@ bool http_get(const std::string& url, std::string& body, std::string& error) {
   Handle req{conn.h ? WinHttpOpenRequest(conn.h, L"GET", object.c_str(), nullptr, WINHTTP_NO_REFERER,
                                          WINHTTP_DEFAULT_ACCEPT_TYPES, flags)
                     : nullptr};
-  if (!req.h || !WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+  const std::wstring auth = bearer.empty() ? std::wstring() : L"Authorization: Bearer " + widen(bearer) + L"\r\n";
+  if (!req.h ||
+      !WinHttpSendRequest(req.h, auth.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : auth.c_str(),
+                          auth.empty() ? 0 : static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
       !WinHttpReceiveResponse(req.h, nullptr)) {
     error = "request failed (" + std::to_string(GetLastError()) + ")";
     return false;
@@ -70,6 +88,11 @@ bool http_get(const std::string& url, std::string& body, std::string& error) {
   DWORD status = 0, size = sizeof(status);
   WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                       &status, &size, WINHTTP_NO_HEADER_INDEX);
+  if (const int r = header_int(req.h, L"X-RateLimit-Remaining"); r >= 0) {
+    g_rate_remaining.store(r);
+    g_rate_limit.store(header_int(req.h, L"X-RateLimit-Limit"));
+  }
+  const int retry = status == 429 ? header_int(req.h, L"Retry-After") : -1;
   for (;;) {
     DWORD avail = 0;
     if (!WinHttpQueryDataAvailable(req.h, &avail) || avail == 0) break;
@@ -80,14 +103,14 @@ bool http_get(const std::string& url, std::string& body, std::string& error) {
     body.resize(at + got);
   }
   if (status != 200) {
-    error = "HTTP " + std::to_string(status);
+    error = "HTTP " + std::to_string(status) + (retry >= 0 ? ", retry after " + std::to_string(retry) + " s" : "");
     return false;
   }
   return true;
 }
 
 bool cached_get(const std::string& url, const std::string& key, int max_age_s, std::string& body,
-                std::string& error) {
+                std::string& error, const std::string& bearer) {
   namespace fs = std::filesystem;
   const fs::path file = fs::path("cache") / (key + ".json");
   std::error_code ec;
@@ -102,7 +125,7 @@ bool cached_get(const std::string& url, const std::string& key, int max_age_s, s
     if (max_age_s < 0 || std::chrono::duration_cast<std::chrono::seconds>(age).count() < max_age_s)
       if (read_cache()) return true;
   }
-  if (http_get(url, body, error)) {
+  if (http_get(url, body, error, bearer)) {
     fs::create_directories(file.parent_path(), ec);
     std::ofstream(file, std::ios::binary) << body;
     return true;

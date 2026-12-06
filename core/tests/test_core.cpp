@@ -9,6 +9,7 @@
 #include "touchfc/detector_presets.hpp"
 #include "touchfc/detr.hpp"
 #include "touchfc/espn.hpp"
+#include "touchfc/goal_api.hpp"
 #include "touchfc/events.hpp"
 #include "touchfc/frame_check.hpp"
 #include "touchfc/ctc.hpp"
@@ -3151,4 +3152,194 @@ TEST_CASE("card_caption: Red Card / Yellow Card as words, nothing else") {
   REQUIRE(find_player("YELLOW CARD  MARTINEZ", m, side, idx));
   REQUIRE(side == 1);
   REQUIRE(idx == 0);
+}
+
+// ---- GOAL API ----
+
+TEST_CASE("goal api: helpers, leagues and team codes") {
+  REQUIRE(goalapi::hash_id("cmr77dvhg0018rx06z11d3k9z") == goalapi::hash_id("cmr77dvhg0018rx06z11d3k9z"));
+  REQUIRE(goalapi::hash_id("a") != goalapi::hash_id("b"));
+  REQUIRE(goalapi::minute_of("67") == 67);
+  REQUIRE(goalapi::minute_of("45+2") == 47);
+  REQUIRE(goalapi::minute_of("90+3'") == 93);
+  REQUIRE(goalapi::minute_of("Half Time") == 0);
+  REQUIRE(goalapi::team_code("Arsenal") == "ARS");
+  REQUIRE(goalapi::team_code("Manchester United") == "MUN");
+  REQUIRE(goalapi::team_code("Coventry City") == "COV");
+  REQUIRE(goalapi::team_code("Brentford FC") == "BRE");
+  REQUIRE(goalapi::team_code("Leeds United") == "LEE");
+  REQUIRE(goalapi::team_code("FC Barcelona") == "BAR");
+
+  const std::string leagues = R"({"success":true,"data":[
+      {"id":"ru","name":"Premier League","countryName":"Russia","season":"2026/2027","popularity":40,"isActive":true},
+      {"id":"en","name":"Premier League","countryName":"England","season":"2026/2027","popularity":99,"isActive":true},
+      {"id":"en-old","name":"Premier League","countryName":"England","season":"2025/2026","popularity":99,"isActive":false},
+      {"id":"pl2","name":"Premier League 2","countryName":"England","season":"2026/2027","popularity":10,"isActive":true}]})";
+  const auto list = goalapi::parse_leagues(leagues);
+  REQUIRE(list.size() == 4);
+  REQUIRE(goalapi::pick_league(list, *goalapi::league_hint("eng.1")) == "en");
+  REQUIRE(goalapi::pick_league(list, *goalapi::league_hint("ita.1")).empty());
+  const std::string ucl = R"({"data":[{"id":"cl","name":"UEFA Champions League","country":{"name":"eurocups"},"isActive":true}]})";
+  REQUIRE(goalapi::pick_league(goalapi::parse_leagues(ucl), *goalapi::league_hint("uefa.champions")) == "cl");
+
+  const std::string teams = R"({"success":true,"data":[{"id":"t-ars","name":"Arsenal"},{"id":"t-mun","name":"Manchester United"},{"name":"no id"}]})";
+  const auto tl = goalapi::parse_teams(teams);
+  REQUIRE(tl.size() == 2);
+  REQUIRE(tl[1].key == "t-mun");
+  REQUIRE(tl[1].id == goalapi::hash_id("t-mun"));
+  REQUIRE(tl[1].code == "MUN");
+}
+
+TEST_CASE("goal api: fixture, form, lineups and players fill MatchInfo") {
+  const std::string fixtures = R"({"success":true,"data":[
+      {"id":"f-other","homeTeamId":"t-ars","awayTeamId":"t-che","homeTeamName":"Arsenal","awayTeamName":"Chelsea"},
+      {"id":"f1","homeTeam":{"id":"t-cov","name":"Coventry City"},"awayTeam":{"id":"t-mun","name":"Manchester United"},
+       "homeTeamSystem":"4-2-3-1","matchStatus":"SCHEDULED"}]})";
+  MatchInfo m{};
+  std::string key;
+  REQUIRE(goalapi::find_fixture(fixtures, "t-mun", "t-cov", m, key));
+  REQUIRE(key == "f1");
+  REQUIRE(m.event_id == goalapi::hash_id("f1"));
+  REQUIRE(std::string(m.team[0].name) == "Coventry City");
+  REQUIRE(std::string(m.team[0].code) == "COV");
+  REQUIRE(m.team[1].provider_id == goalapi::hash_id("t-mun"));
+  REQUIRE(std::string(m.team[0].formation) == "4-2-3-1");
+  REQUIRE_FALSE(goalapi::find_fixture(fixtures, "t-mun", "t-ars", m, key));
+
+  const std::string fix = R"({"success":true,"data":{"id":"f1","matchStatus":"LIVE","matchPeriod":"SECOND_HALF",
+      "matchElapsed":67,"homeTeamScore":"1","awayTeamScore":"2","awayTeamSystem":"3-4-2-1"}})";
+  ProviderScore p;
+  REQUIRE(goalapi::parse_fixture(fix, m, p));
+  REQUIRE(p.state == 2);
+  REQUIRE(p.score[0] == 1);
+  REQUIRE(p.score[1] == 2);
+  REQUIRE(std::string(m.team[1].formation) == "3-4-2-1");
+  ProviderScore pre;
+  REQUIRE(goalapi::parse_fixture(R"({"data":{"matchStatus":"SCHEDULED","homeTeamScore":null}})", m, pre));
+  REQUIRE(pre.state == 1);
+  REQUIRE(pre.score[0] == -1);
+
+  const std::string results = R"({"data":[
+      {"homeTeamId":"t-cov","awayTeamId":"x","homeTeamScore":"2","awayTeamScore":"0","kickoffUtc":"2026-11-01T15:00:00Z"},
+      {"homeTeamId":"y","awayTeamId":"t-cov","homeTeamScore":"3","awayTeamScore":"1","kickoffUtc":"2026-11-08T15:00:00Z"},
+      {"homeTeamId":"t-cov","awayTeamId":"z","homeTeamScore":"1","awayTeamScore":"1","kickoffUtc":"2026-10-25T15:00:00Z"},
+      {"homeTeamId":"t-cov","awayTeamId":"q","homeTeamScore":null,"awayTeamScore":null,"kickoffUtc":"2026-12-20T15:00:00Z"}]})";
+  REQUIRE(goalapi::parse_form(results, "t-cov") == "DWL");
+
+  // Lineups: starters by lineupPosition (back to front), then the bench.
+  const std::string lu = R"({"success":true,"data":{"hasLineups":true,"homeFormation":"4-2-3-1","awayFormation":"4-3-3",
+      "home":{"startingLineups":[
+        {"lineupPlayer":"Striker","lineupNumber":"9","lineupPosition":"11","playerPosition":"Forwards"},
+        {"lineupPlayer":"Keeper","lineupNumber":"1","lineupPosition":"1","playerPosition":"Goalkeepers"},
+        {"lineupPlayer":"RB","lineupNumber":"2","lineupPosition":"2","playerPosition":"Defenders"},
+        {"lineupPlayer":"CB1","lineupNumber":"5","lineupPosition":"3","playerPosition":"Defenders"},
+        {"lineupPlayer":"CB2","lineupNumber":"6","lineupPosition":"4","playerPosition":"Defenders"},
+        {"lineupPlayer":"LB","lineupNumber":"3","lineupPosition":"5","playerPosition":"Defenders"},
+        {"lineupPlayer":"DM1","lineupNumber":"4","lineupPosition":"6","playerPosition":"Midfielders"},
+        {"lineupPlayer":"DM2","lineupNumber":"8","lineupPosition":"7","playerPosition":"Midfielders"},
+        {"lineupPlayer":"RW","lineupNumber":"7","lineupPosition":"8","playerPosition":"Forwards"},
+        {"lineupPlayer":"AM","lineupNumber":"10","lineupPosition":"9","playerPosition":"Midfielders"},
+        {"lineupPlayer":"LW","lineupNumber":"11","lineupPosition":"10","playerPosition":"Forwards"}],
+       "substitutes":[{"lineupPlayer":"Sub","lineupNumber":"14","lineupPosition":null,"playerPosition":"Midfielders"}]},
+      "away":{"startingLineups":[],"substitutes":[]}}})";
+  REQUIRE(goalapi::parse_lineups(lu, m));
+  REQUIRE(m.lineup_ok == 1);
+  REQUIRE(m.team[0].n == 12);
+  REQUIRE(m.team[0].squad[11].starter == 0);
+  REQUIRE(std::string(m.team[0].squad[1].pos) == "GK");
+  XiSpot xi[11];
+  REQUIRE(layout_xi(m.team[0], xi) == 11);
+  REQUIRE(std::string(m.team[0].squad[xi[0].idx].name) == "Keeper");
+  // The wide forwards sit in the row of three, the striker alone up front.
+  REQUIRE(std::string(m.team[0].squad[xi[10].idx].name) == "Striker");
+  REQUIRE(std::string(m.team[0].squad[xi[7].idx].name) == "RW");
+  REQUIRE(std::string(m.team[0].squad[xi[9].idx].name) == "LW");
+  REQUIRE(m.team[1].n == 0);  // no lineup for the away side yet
+
+  // Season stats onto the lineup by shirt number; the lineup's name stays.
+  const std::string players = R"({"success":true,"data":[
+      {"name":"Full Striker Name","number":"9","type":"Forwards","injured":"No","matchPlayed":"14","goals":"8","assists":2,"shotsTotal":"31"},
+      {"name":"Injured Guy","number":"23","type":"Defenders","injured":"Yes"}]})";
+  REQUIRE(goalapi::parse_players(players, m.team[0]));
+  REQUIRE(m.team[0].n == 12);  // lineup out: nobody added
+  REQUIRE(std::string(m.team[0].squad[0].name) == "Striker");
+  REQUIRE(m.team[0].squad[0].goals == 8);
+  REQUIRE(m.team[0].squad[0].assists == 2);
+  REQUIRE(m.team[0].squad[0].starter == 1);
+  TeamInfo pre_t{};
+  REQUIRE(goalapi::parse_players(players, pre_t));
+  REQUIRE(pre_t.n == 2);
+  REQUIRE(pre_t.squad[1].out == 1);
+  REQUIRE(std::string(pre_t.squad[1].pos) == "DEF");
+}
+
+TEST_CASE("goal api: events give goals, cards and substitutions") {
+  MatchInfo m{};
+  m.team[0].n = 2;
+  std::snprintf(m.team[0].squad[0].name, sizeof(m.team[0].squad[0].name), "%s", "Starter A");
+  m.team[0].squad[0].starter = 1;
+  std::snprintf(m.team[0].squad[1].name, sizeof(m.team[0].squad[1].name), "%s", "Bench B");
+  // Grouped, as GET /fixtures/{id}/events returns it.
+  const std::string ev = R"({"success":true,"fixtureId":"f1","data":[],"grouped":{
+      "goals":[{"time":"23","type":"Goal","score":"1 - 0","homeScorer":"Starter A","awayScorer":null,"info":null},
+               {"time":"45+2","type":"Goal","score":"1 - 1","homeScorer":null,"awayScorer":"Away Nine","info":"Penalty"},
+               {"time":"80","type":"Goal","score":"1 - 2","homeScorer":"Own Goaler","awayScorer":null,"info":"Own Goal"}],
+      "cards":[{"time":"30","type":"Yellow Card","homeScorer":null,"awayScorer":"Away Five"},
+               {"time":"88","type":"Red Card","homeScorer":"Starter A","awayScorer":null},
+               {"time":"89","type":"card","homeScorer":"Nobody"}],
+      "substitutions":[{"time":"60","type":"Substitution","homeScorer":"Starter A","homeAssist":"Bench B"},
+                       {"time":"70","type":"subst","awayScorer":"Off Guy | On Guy"}],
+      "other":[]}})";
+  const goalapi::Events e = goalapi::parse_events(ev, m);
+  REQUIRE(e.goals.size() == 3);
+  REQUIRE(e.goals[0].side == 0);
+  REQUIRE(std::string(e.goals[0].name) == "Starter A");
+  REQUIRE(e.goals[0].kind == kGoalOpen);
+  REQUIRE(e.goals[1].side == 1);
+  REQUIRE(e.goals[1].minute == 47);
+  REQUIRE(e.goals[1].kind == kGoalPenalty);
+  REQUIRE(e.goals[2].side == 1);  // the score says the away side went up
+  REQUIRE(e.goals[2].own_goal == 1);
+  REQUIRE(e.bookings.cards.size() == 2);  // the colourless one is dropped
+  REQUIRE(e.bookings.cards[0].color == kCardYellow);
+  REQUIRE(e.bookings.cards[0].side == 1);
+  REQUIRE(std::string(e.bookings.cards[0].name) == "Away Five");
+  REQUIRE(e.bookings.cards[1].color == kCardRed);
+  REQUIRE(e.bookings.cards[1].minute == 88);
+  REQUIRE(e.bookings.subs.size() == 2);
+  // The starter went off, whichever field held him.
+  REQUIRE(std::string(e.bookings.subs[0].off) == "Starter A");
+  REQUIRE(std::string(e.bookings.subs[0].on) == "Bench B");
+  REQUIRE(e.bookings.subs[1].side == 1);
+  REQUIRE(std::string(e.bookings.subs[1].off) == "Off Guy");
+  REQUIRE(std::string(e.bookings.subs[1].on) == "On Guy");
+  REQUIRE_FALSE(e.raw_card.empty());
+  ProviderScore p;
+  goalapi::add_plays(e, p);
+  REQUIRE(p.n == 3);
+
+  // Not grouped: the type decides.
+  const std::string flat = R"({"data":[{"time":"10","type":"yellowcard","homeFault":"Starter A"},
+      {"time":"12","homeScorer":"Starter A","score":"1-0"},{"time":"50","type":"substitution","awayScorer":"X | Y"}]})";
+  const goalapi::Events f = goalapi::parse_events(flat, m);
+  REQUIRE(f.goals.size() == 1);
+  REQUIRE(f.bookings.cards.size() == 1);
+  REQUIRE(f.bookings.cards[0].color == kCardYellow);
+  REQUIRE(std::string(f.bookings.cards[0].name) == "Starter A");
+  REQUIRE(f.bookings.subs.size() == 1);
+  REQUIRE(goalapi::parse_events("{bad", m).goals.empty());
+}
+
+TEST_CASE("goal api: full-time team statistics") {
+  MatchInfo m{};
+  const std::string st = R"({"success":true,"data":{"hasStatistics":true,"match":{"fullTime":[
+      {"type":"Ball Possession","home":"58%","away":"42%"},{"type":"Passes Total","home":"512","away":"377"},
+      {"type":"Passes Accurate","home":"451","away":""},{"type":"Shots Total","home":"14","away":"9"}],
+      "firstHalf":[],"secondHalf":[]},"players":{"home":[],"away":[]}}})";
+  REQUIRE(goalapi::parse_statistics(st, m));
+  REQUIRE(std::abs(m.team[0].post.possession_pct - 58.f) < 0.01f);
+  REQUIRE(m.team[1].post.passes == 377);
+  REQUIRE(m.team[0].post.passes_ok == 451);
+  REQUIRE(m.team[1].post.passes_ok == -1);  // empty: not recorded
+  REQUIRE(m.team[0].post.shots == 14);
 }
