@@ -161,6 +161,7 @@ struct Config {
   float shot_zone_m = 35.f;          // a shot starts this close to the goal
   float shot_end_m = 9.f;            // a loose ball this close to the goal line ends a shot
   float shot_blind_m = 22.f;         // release this close, unseen, then dead: a shot (0 off)
+  float min_shot_xg = 0.01f;         // a shot worth less is not counted
   float key_pass_window_s = 5.f;     // completed pass then shot by the same team
   float key_pass_cooldown_s = 1.5f;  // one key pass per team in this long
   // TFC rating (spec 11.5): xT-based, shown as rating_base + contributions
@@ -232,7 +233,7 @@ struct Config {
   std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
   std::uint8_t replay_fps = 50;      // mini replay thumbnails a second (kReplayFpsMin..kReplayFpsMax)
   std::uint8_t bug_card_text = 1;    // a "Red Card" / "Yellow Card" caption read by the scorebug OCR adds that card
-  std::uint8_t pad_end[3]{};         // explicit: no implicit padding (SeqLock copies the bytes)
+  std::uint8_t pad_end[7]{};         // explicit: no implicit padding (SeqLock copies the bytes)
 };
 
 // Config.layers: overlay pieces the user can switch off.

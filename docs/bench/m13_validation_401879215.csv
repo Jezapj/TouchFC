@@ -1,0 +1,9 @@
+team,metric,vision,provider
+AVL,passes,1443,622
+AVL,pass_pct,52.5,87.8
+AVL,possession_pct,42.5,67.7
+AVL,shots,18,22
+CRY,passes,1578,306
+CRY,pass_pct,55.7,76.5
+CRY,possession_pct,57.5,32.3
+CRY,shots,22,5

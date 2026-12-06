@@ -96,6 +96,7 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(shot_zone_m, Events, "shot zone m", 10.f, 60.f, "A shot must start this close to the goal."),
     TOUCHFC_CFG(shot_end_m, Events, "shot end depth m", 2.f, 20.f, "A loose ball this close to the goal line ends a shot."),
     TOUCHFC_CFG(shot_blind_m, Events, "unseen shot range m (0 off)", 0.f, 40.f, "A ball released this close to goal, then lost with play going dead, counts as a shot. 0 turns it off."),
+    TOUCHFC_CFG(min_shot_xg, Events, "min shot xG", 0.f, 0.1f, "A ball toward goal worth less xG than this is not counted as a shot (a clearance or a cross from a tight angle)."),
     TOUCHFC_CFG(key_pass_window_s, Events, "key pass window s", 1.f, 15.f, "A completed pass followed by a shot from the same team within this time is a key pass."),
     TOUCHFC_CFG(key_pass_cooldown_s, Events, "key pass cooldown s", 0.f, 10.f, "After a key pass, another by the same team within this time is not counted (a run of passes in the box is one chance)."),
 

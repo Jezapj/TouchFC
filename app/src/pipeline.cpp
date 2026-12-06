@@ -296,6 +296,7 @@ void Pipeline::update_possession(FrameSlot& slot) {
     ep.shot_zone_m = cfg.shot_zone_m;
     ep.shot_end_m = cfg.shot_end_m;
     ep.shot_blind_m = cfg.shot_blind_m;
+    ep.min_shot_xg = cfg.min_shot_xg;
     ep.key_pass_window_s = cfg.key_pass_window_s;
     ep.key_pass_cooldown_s = cfg.key_pass_cooldown_s;
     ep.attack_dir = attack_dir.load(std::memory_order_relaxed);
@@ -1107,6 +1108,7 @@ void Pipeline::update_play(FrameSlot& slot, const Config& cfg) {
       ep.rating_loss_k = cfg.rating_loss_k;
       ep.rating_loss_base = cfg.rating_loss_base;
       ep.rating_shot = cfg.rating_shot;
+      ep.min_shot_xg = cfg.min_shot_xg;
       const int n = events_.stop(play_t_s_, evs, ep);
       for (int k = 0; k < n; ++k) {
         log_event(evs[k]);

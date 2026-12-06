@@ -41,6 +41,7 @@ struct EventParams {
   float shot_zone_m = 35.f;
   float shot_end_m = 9.f;     // a loose ball this close to the goal line ends a shot
   float shot_blind_m = 22.f;  // release this close, then unseen until a dead ball: a shot (0 off)
+  float min_shot_xg = 0.01f;  // a "shot" worth less is not one (a clearance, a cross from the byline)
   float key_pass_window_s = 5.f;
   float key_pass_cooldown_s = 1.5f;  // one key pass per team in this long (a run of passes in the box is one)
   int attack_dir = 1;  // team 1 attacks +x when 1; team 2 the other way
@@ -222,8 +223,10 @@ class EventDetector {
   // incomplete pass (out of play).
   int stop(float t_s, Event* out, const EventParams& p) noexcept {
     int n = 0;
-    if (free_ && (shot_cand_ || shot_end(t_s, p) || shot_blind(t_s, p))) n += emit_shot(t_s, out + n, p);
-    else if (free_ && flew_ && moved() >= p.pass_min_dist_m) n += emit_pass(t_s, false, 0, 0, false, out + n, p);
+    int shot = 0;
+    if (free_ && (shot_cand_ || shot_end(t_s, p) || shot_blind(t_s, p))) shot = emit_shot(t_s, out + n, p);
+    n += shot;
+    if (!shot && free_ && flew_ && moved() >= p.pass_min_dist_m) n += emit_pass(t_s, false, 0, 0, false, out + n, p);
     holder_ = 0;
     free_ = false;
     hist_n_ = 0;
@@ -387,8 +390,10 @@ class EventDetector {
         cur_y_ = f.by;
         const bool same = f.team == rel_team_;
         recv_press_ = same ? f.pressure : 0.f;
-        if (!same && (shot_cand_ || shot_end(f.t_s, p))) {
-          n += emit_shot(f.t_s, out + n, p);
+        // Not a shot after all (too little xG): a pass the other team won.
+        const int shot = !same && (shot_cand_ || shot_end(f.t_s, p)) ? emit_shot(f.t_s, out + n, p) : 0;
+        if (shot) {
+          n += shot;
         } else {
           if (moved() >= p.pass_min_dist_m)
             n += emit_pass(f.t_s, same, f.holder, f.team, !same && speed > p.ball_flight_min_mps, out + n, p);
@@ -599,15 +604,19 @@ class EventDetector {
     return true;
   }
 
+  // 0 (and nothing counted) when the chance is worth under min_shot_xg: a
+  // ball toward goal from there is not a shot.
   int emit_shot(float t, Event* out, const EventParams& p) noexcept {
     shot_cand_ = false;
     const int team_i = rel_team_ - 1;
     if (team_i < 0 || team_i > 1) return 0;
     t = shot_t_;
     const float gx = shot_gx_, y_at = shot_y_;
+    const float xg = shot_xg(rel_x_, rel_y_, gx, rel_press_);
+    if (xg < p.min_shot_xg) return 0;
     ++stats_.shots[team_i];
     shot_takes_key_xg(team_i);
-    last_shot_xg_ = shot_xg(rel_x_, rel_y_, gx, rel_press_);
+    last_shot_xg_ = xg;
     stats_.xg[team_i] += last_shot_xg_;
     if (TrackStats* ts = slot(rel_track_, rel_team_)) ++ts->shots;
     rate(rel_track_, rel_team_, p.rating_shot);

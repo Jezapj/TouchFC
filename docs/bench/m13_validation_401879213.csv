@@ -1,9 +1,9 @@
 team,metric,vision,provider
-CHE,passes,575,133
-CHE,pass_pct,54.8,83.5
-CHE,possession_pct,55.7,53.0
-CHE,shots,6,7
-LIV,passes,569,123
-LIV,pass_pct,54.3,78.9
-LIV,possession_pct,44.3,47.0
-LIV,shots,13,3
+CHE,passes,374,489
+CHE,pass_pct,50.0,84.5
+CHE,possession_pct,46.9,54.1
+CHE,shots,7,23
+LIV,passes,411,417
+LIV,pass_pct,57.4,81.1
+LIV,possession_pct,53.1,45.9
+LIV,shots,12,9

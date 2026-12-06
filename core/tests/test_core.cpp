@@ -1889,6 +1889,24 @@ TEST_CASE("events: a struck ball lost at once, then a dead ball, is a shot") {
 
 // ---- M18 match flow ----
 
+TEST_CASE("events: a shot worth under min_shot_xg is not counted") {
+  for (const float floor : {0.f, 0.9f}) {
+    Sim s;
+    s.p.min_shot_xg = floor;
+    for (int k = 0; k < 10; ++k) s.frame(36.f, 3.f, 9, 1);  // 16.8 m out, well under 0.9 xG
+    for (int k = 0; k < 30; ++k) {
+      EventFrame f;
+      f.t_s = s.t;
+      s.n += s.d.step(f, 0.04f, s.log + s.n, s.p);
+      s.t += 0.04f;
+    }
+    Event out[4];
+    s.d.stop(s.t, out, s.p);
+    REQUIRE(s.d.team_stats().shots[0] == (floor > 0.f ? 0u : 1u));
+    if (floor > 0.f) REQUIRE(s.d.team_stats().xg[0] == 0.f);
+  }
+}
+
 TEST_CASE("events: a back-pass toward the team's own goal is never a shot") {
   // Team A attacks +x. A hard ball from 25 m out, straight at A's own goal
   // mouth, gathered by A's keeper: a pass, and nobody's shot.

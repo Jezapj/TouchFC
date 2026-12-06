@@ -324,7 +324,6 @@ class App {
   TimeNs heat_t_ = 0;
   int dead_rot_ = 0, dead_panel_ = -1;
   TimeNs dead_panel_t0_ = 0;
-  bool stop_log_ = false;
   MatchInfo match_{};
   int league_idx_ = 0;
   char last_league_[24]{};  // match_.league the picker last followed
@@ -1286,10 +1285,9 @@ void App::draw_replay() {
     ClipBuffer& c = clip_at(replay_clip_);
     const float el = static_cast<float>(now - replay_t0_) * 1e-9f;
     const float loops = el / length(c);
-    const bool is_log = replay_clip_ == kLog;
     bool end;
     if (cur_big_) end = !big_replay_ || log_ready || el >= kBigMaxS;
-    else end = big >= 0 || (is_log ? stop_log_ : !autoplay || log_ready || (next >= 0 && loops >= 1.f)) ||
+    else end = big >= 0 || !autoplay || log_ready || (next >= 0 && loops >= 1.f) ||
                loops * length(c) >= 2.f * length(c) + kFadeS;
     if (end) {
       c.state.store(ClipState::Free, std::memory_order_release);
@@ -1297,7 +1295,6 @@ void App::draw_replay() {
       big_replay_ = cur_big_ = false;
     }
   }
-  stop_log_ = false;
   if (replay_clip_ < 0 && (big >= 0 || log_ready || next >= 0)) {
     const int pick = big >= 0 ? big : log_ready ? kLog : next;
     ClipState s = ClipState::Ready;
@@ -1305,7 +1302,8 @@ void App::draw_replay() {
       replay_clip_ = pick;
       replay_t0_ = now;
       replay_frame_ = -1;
-      cur_big_ = pick == big;
+      // The instant replay and a pick from the replay log play big, until closed.
+      cur_big_ = pick == big || pick == kLog;
       if (cur_big_) {
         big_wait_ = false;
         big_replay_ = true;
@@ -1355,14 +1353,33 @@ void App::draw_replay() {
     fg->AddRectFilled(big_pos_, ImVec2(big_pos_.x + big_sz_.x, big_pos_.y + big_sz_.y),
                       IM_COL32(12, 14, 18, static_cast<int>(235 * alpha)), 10.f * dpi_);
     fg->AddRectFilled(ImVec2(p.x, p.y + 2.f), ImVec2(p.x + 5.f * dpi_, p.y + fs * 1.6f), IM_COL32(46, 200, 110, static_cast<int>(255 * alpha)));
+    const char* title = replay_clip_ != kLog ? "INSTANT REPLAY"
+                        : c.req.kind == 1       ? "REPLAY   SHOT"
+                        : c.req.kind == 0       ? "REPLAY   KEY PASS"
+                                                : "REPLAY";
     fg->AddText(font, fs * 1.6f, ImVec2(p.x + 12.f * dpi_, p.y), IM_COL32(255, 255, 255, static_cast<int>(255 * alpha)),
-                "INSTANT REPLAY");
+                title);
     const char* hint = replay_key_ok_ ? "x0.5     Alt+R closes" : "x0.5     close it in the menu";
     const ImVec2 hs = font->CalcTextSizeA(fs, FLT_MAX, 0.f, hint);
     fg->AddText(ImVec2(p.x + w - hs.x, p.y + 0.3f * fs), IM_COL32(200, 204, 210, static_cast<int>(230 * alpha)), hint);
     const ImVec2 ip(p.x, p.y + head);
     fg->AddImage(tex, ip, ImVec2(ip.x + w, ip.y + h), ImVec2(0, 0), ImVec2(1, 1),
                  IM_COL32(255, 255, 255, static_cast<int>(255 * alpha)));
+    // A shot or key pass: its line on the picture, as on the small replay.
+    const ThumbMeta& bm = c.meta[k];
+    Homography binv;
+    if (c.req.kind != 2 && bm.pitch_valid && bm.src_w && invert3(bm.h, binv.h)) {
+      float ax, ay, bx, by;
+      if (apply_homography(binv, c.req.sx, c.req.sy, ax, ay) && apply_homography(binv, c.req.ex, c.req.ey, bx, by)) {
+        const float sx = w / bm.src_w, sy = h / bm.src_h;
+        const ImU32 col = (kit_color(c.req.team == 2 ? 1 : 0) & 0x00FFFFFFu) | (static_cast<ImU32>(alpha * 230.f) << 24);
+        const ImVec2 a(ip.x + ax * sx, ip.y + ay * sy), b(ip.x + bx * sx, ip.y + by * sy);
+        fg->PushClipRect(ip, ImVec2(ip.x + w, ip.y + h), true);
+        fg->AddLine(a, b, col, 3.5f * dpi_);
+        fg->AddCircleFilled(b, 6.f * dpi_, col);
+        fg->PopClipRect();
+      }
+    }
     const float prog = std::fmod(el, len) / len;
     fg->AddRectFilled(ImVec2(ip.x, ip.y + h + 3.f * dpi_), ImVec2(ip.x + w, ip.y + h + 6.f * dpi_),
                       IM_COL32(255, 255, 255, static_cast<int>(50 * alpha)));
@@ -1625,20 +1642,34 @@ void card_rect(ImDrawList* dl, ImVec2 p, float h, std::uint8_t color, float a = 
 }
 }  // namespace
 
-// A side's cards beside its code on the score line: reds, then yellows.
+// A side's cards beside its code on the score line: one card per colour
+// (red, then yellow), with the count on it from the second of that colour.
 // same_line: after the item before, on its line.
 void App::card_chips(int side, bool same_line) {
-  const int red = cards_shown(side, kCardRed), yel = cards_shown(side, kCardYellow);
-  if (red + yel == 0) return;
-  const float h = ImGui::GetTextLineHeight() * 0.8f, step = 0.68f * h + 3.f;
-  const int n = std::min(red + yel, 6);
+  const int count[2] = {cards_shown(side, kCardRed), cards_shown(side, kCardYellow)};
+  if (count[0] + count[1] == 0) return;
+  const float lh = ImGui::GetTextLineHeight(), h = lh * 0.95f, cw = 0.68f * h, step = cw + 4.f;
+  ImFont* font = ImGui::GetFont();
+  const float fs = ImGui::GetFontSize() * 0.78f;
   if (same_line) ImGui::SameLine(0.f, 6.f);
   const ImVec2 p = ImGui::GetCursorScreenPos();
   auto* dl = ImGui::GetWindowDrawList();
-  for (int k = 0; k < n; ++k)
-    card_rect(dl, ImVec2(p.x + k * step, p.y + 0.1f * ImGui::GetTextLineHeight()), h,
-              k < red ? kCardRed : kCardYellow);
-  ImGui::Dummy(ImVec2(n * step, ImGui::GetTextLineHeight()));
+  int k = 0;
+  for (int c = 0; c < 2; ++c) {
+    if (count[c] == 0) continue;
+    const std::uint8_t color = c == 0 ? kCardRed : kCardYellow;
+    const ImVec2 q(p.x + k * step, p.y + 0.5f * (lh - h));
+    card_rect(dl, q, h, color);
+    if (count[c] > 1) {
+      char num[4];
+      std::snprintf(num, sizeof(num), "%d", std::min(count[c], 99));
+      const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, num);
+      dl->AddText(font, fs, ImVec2(q.x + 0.5f * (cw - ts.x), q.y + 0.5f * (h - ts.y)),
+                  color == kCardRed ? IM_COL32(255, 255, 255, 255) : IM_COL32(20, 16, 0, 255), num);
+    }
+    ++k;
+  }
+  ImGui::Dummy(ImVec2(k * step, lh));
 }
 
 // Pixel flames along the bottom edge, in the attacking team's colour, that
@@ -2328,7 +2359,7 @@ void App::draw_replays_tab(Config& cfg) {
   }
   const bool playing = replay_clip_ == 2;
   if (playing) {
-    if (ImGui::Button("Stop")) stop_log_ = true;
+    if (ImGui::Button("Stop")) big_replay_ = false;
     ImGui::SameLine();
     ImGui::TextDisabled("playing on the overlay");
   }
@@ -2347,7 +2378,7 @@ void App::draw_replays_tab(Config& cfg) {
       ImGui::TextUnformatted(it->team == 1 || it->team == 2 ? code(it->team - 1) : "");
       ImGui::TableNextColumn();
       if (ImGui::SmallButton("Play")) {
-        stop_log_ = playing;  // the one on screen makes way
+        if (playing) big_replay_ = false;  // the one on screen makes way
         ServiceCmd c;
         c.kind = ServiceCmd::Kind::PlayLog;
         c.log_id = it->id;
