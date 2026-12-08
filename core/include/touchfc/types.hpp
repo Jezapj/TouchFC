@@ -187,6 +187,7 @@ struct Config {
   float dead_panel_s = 3.f;          // dead this long: a lineup / line / momentum panel shows
   float goal_banner_s = 90.f;        // scorer banner stays this long
   float popup_s = 3.f;               // shot / key pass / turnover pop-ups
+  float replay_kp_min_xg = 0.4f;     // a key pass gets a mini replay at this xG or more
   // Ball filter
   float ball_max_speed = 1.5f;       // the ball crosses at most this many picture widths a second
   float ball_park_s = 2.f;           // a ball alone and still this long is a spare one
@@ -233,7 +234,7 @@ struct Config {
   std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
   std::uint8_t replay_fps = 50;      // mini replay thumbnails a second (kReplayFpsMin..kReplayFpsMax)
   std::uint8_t bug_card_text = 1;    // a "Red Card" / "Yellow Card" caption read by the scorebug OCR adds that card
-  std::uint8_t pad_end[7]{};         // explicit: no implicit padding (SeqLock copies the bytes)
+  std::uint8_t pad_end[3]{};         // explicit: no implicit padding (SeqLock copies the bytes)
 };
 
 // Config.layers: overlay pieces the user can switch off.
@@ -248,6 +249,8 @@ enum Layer : std::uint32_t {
   kLayerReplayAuto = 1u << 7,   // key moments play by themselves (they are logged either way)
   kLayerPassMap = 1u << 8,      // pass direction / distance map on a dead ball
   kLayerBookings = 1u << 9,     // card and substitution pop-ups
+  kLayerWinProb = 1u << 10,     // win / draw / win odds on a dead ball
+  kLayerTable = 1u << 11,       // league table on a dead ball
 };
 
 enum class MinimapDeadMode : std::uint8_t { Freeze = 0, Hide = 1 };

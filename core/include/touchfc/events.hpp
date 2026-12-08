@@ -148,11 +148,11 @@ inline float shot_xg(float x, float y, float gx, float pressure = 0.f) noexcept 
   return std::fmin(kXgMax, v / (1.f + 0.35f * std::fmax(0.f, pressure)));
 }
 
-// A key pass is worth a little less than a shot from where it was received;
-// the two meet at the top.
+// A key pass is worth about three quarters of a shot from where it was
+// received: the receiver still has to get the shot away.
 inline float key_pass_xg(float x, float y, float gx, float pressure = 0.f) noexcept {
   const float v = shot_xg(x, y, gx, pressure);
-  return v * (0.88f + 0.12f * v);
+  return v * (0.68f + 0.1f * v);
 }
 
 struct TrackStats {

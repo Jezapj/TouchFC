@@ -97,6 +97,20 @@ struct SubInfo {
 inline constexpr int kCardsMax = 24;
 inline constexpr int kSubsMax = 24;
 
+// One row of the provider's league table (the group with this match's teams).
+struct TableRow {
+  char name[24]{};
+  std::uint32_t id = 0;     // provider team id
+  std::int16_t gd = 0;
+  std::int16_t pts = 0;
+  std::uint8_t rank = 0;
+  std::uint8_t played = 0;
+  std::uint8_t w = 0, d = 0, l = 0;
+  std::uint8_t pad[3]{};
+};
+
+inline constexpr int kTableMax = 36;
+
 struct MatchInfo {
   std::uint32_t version = 0;
   std::uint32_t event_id = 0;   // provider fixture id, 0 until found
@@ -121,6 +135,15 @@ struct MatchInfo {
   std::uint32_t sub_n = 0;
   CardInfo cards[kCardsMax]{};
   SubInfo subs[kSubsMax]{};
+  // Pre-match bookmaker odds as probabilities (home, draw, away; margin taken
+  // out), kept from the first summary that has them.
+  float odds_p[3]{};
+  std::uint8_t odds_ok = 0;
+  std::uint8_t table_n = 0;
+  std::uint8_t pad2[2]{};
+  char odds_by[16]{};       // bookmaker
+  char table_name[40]{};    // e.g. "English Premier League"
+  TableRow table[kTableMax]{};
 
   int cards_of(int side, std::uint8_t color) const noexcept {
     int n = 0;

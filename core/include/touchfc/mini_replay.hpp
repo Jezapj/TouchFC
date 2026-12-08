@@ -205,9 +205,11 @@ class KeyRing {
 struct ClipReq {
   float t_s = 0.f;  // event time on the video clock
   float sx = 0.f, sy = 0.f, ex = 0.f, ey = 0.f;
+  float flight_s = 0.f;   // release to arrival; the ball arrives at t_s (0 unknown)
   std::uint8_t kind = 0;  // 0 pass, 1 shot, 2 manual test
   std::uint8_t team = 0;
-  std::uint8_t pad[2]{};
+  std::uint8_t xg_pct = 0;  // the chance's xG, 0..100 (0 unknown)
+  std::uint8_t pad = 0;
 };
 
 enum class ClipState : std::uint8_t { Free = 0, Filling, Ready, Playing };

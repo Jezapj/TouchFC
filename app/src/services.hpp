@@ -24,7 +24,8 @@ struct OcrCrop;
 
 // Where fixtures, lineups, the provider's score and bookings come from. Fixed
 // for a session (picked on the start screen). ESPN goes once GOAL API is proven.
-enum class DataProvider : std::uint8_t { Espn = 0, GoalApi = 1 };
+// None: highlight mode, no network; teams and score from the scorebug only.
+enum class DataProvider : std::uint8_t { Espn = 0, GoalApi = 1, None = 2 };
 
 struct ServiceCmd {
   enum class Kind : std::uint8_t { SetLeague, SetTeams, ClearTeams, Refresh, Sub, PlayLog, Card, UndoBooking };

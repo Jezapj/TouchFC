@@ -16,6 +16,7 @@
 #include "touchfc/pitch_calib.hpp"
 #include "touchfc/pitch_landmarks.hpp"
 #include "touchfc/play_state.hpp"
+#include "touchfc/win_prob.hpp"
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
@@ -119,6 +120,7 @@ class App {
   void on_tray(LPARAM lp);
   void on_shell_cmd(UINT id);
   bool view_interactive() const { return view_interactive_; }
+  bool big_replay_up() const { return replay_clip_ >= 0 && cur_big_; }
   void on_view_click(int x, int y, bool right);
   void instant_replay();  // Alt+R and the menu: start the big replay, or close it
 
@@ -158,7 +160,7 @@ class App {
   void draw_provider_pick();
   void load_provider();
   bool provider_loaded_ = false;
-  int provider_ = 0;          // DataProvider: 0 ESPN, 1 GOAL API
+  int provider_ = 0;          // DataProvider: 0 ESPN, 1 GOAL API, 2 none (highlights)
   char goal_key_[160]{};      // the GOAL API key, from GOAL_API_KEY
   std::unique_ptr<PitchModel> make_pitch();
   void imgui_begin(Binding& binding);
@@ -284,6 +286,16 @@ class App {
   void draw_lines(float w);
   void draw_momentum(float w);
   void draw_passes(float w);
+  void draw_winprob(float w);
+  void draw_table(float w);
+  Outcome win_now();
+  void track_win();
+  void draw_action_arrow(ImDrawList* dl, const ClipBuffer& c, int k, float t, ImVec2 ip, float w, float h, float alpha);
+  void update_view_input();
+  float pre_lh_ = kWinPriorHome, pre_la_ = kWinPriorAway;  // fitted to match_.odds_p
+  float pre_fit_[3] = {-1.f, -1.f, -1.f};
+  std::uint8_t wp_hist_[kFlowBins][2]{};  // home, away win % + 1 per match minute (0: none)
+  std::uint32_t wp_event_ = 0xffffffffu;
   void draw_layer_toggles(Config& cfg);
   void draw_replays_tab(Config& cfg);
   void draw_match_controls();
@@ -474,7 +486,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       break;
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
-      if (app && !binding->control && app->view_interactive())
+      if (app && !binding->control && (app->view_interactive() || (app->big_replay_up() && binding->imgui && !ImGui::GetIO().WantCaptureMouse)))
         app->on_view_click(static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam)),
                            msg == WM_RBUTTONDOWN);
       return 0;
@@ -1254,8 +1266,8 @@ void App::draw_card() {
 // M15: play the oldest ready clip at half speed, twice, then fade. A newer
 // clip takes over once the current one has played through once. An instant
 // replay the user asked for (big_wait_) jumps the queue, plays large in the
-// middle of the picture and loops until closed (Alt+R, the menu, a click on
-// it), at most a minute.
+// middle of the picture and loops until closed (Alt+R, the menu, or a click
+// anywhere on the overlay), at most a minute.
 void App::draw_replay() {
   if (!pipe_) return;
   constexpr float kFadeS = 0.5f, kBigMaxS = 60.f;
@@ -1316,6 +1328,7 @@ void App::draw_replay() {
       }
     }
   }
+  update_view_input();  // the big replay takes a click anywhere to close
   if (replay_clip_ < 0) return;
   const ClipBuffer& c = clip_at(replay_clip_);
   const float len = length(c);
@@ -1359,33 +1372,20 @@ void App::draw_replay() {
     fg->AddRectFilled(big_pos_, ImVec2(big_pos_.x + big_sz_.x, big_pos_.y + big_sz_.y),
                       IM_COL32(12, 14, 18, static_cast<int>(235 * alpha)), 10.f * dpi_);
     fg->AddRectFilled(ImVec2(p.x, p.y + 2.f), ImVec2(p.x + 5.f * dpi_, p.y + fs * 1.6f), IM_COL32(46, 200, 110, static_cast<int>(255 * alpha)));
-    const char* title = replay_clip_ != kLog ? "INSTANT REPLAY"
-                        : c.req.kind == 1       ? "REPLAY   SHOT"
-                        : c.req.kind == 0       ? "REPLAY   KEY PASS"
-                                                : "REPLAY";
+    char title[48];
+    if (replay_clip_ != kLog || c.req.kind == 2) std::snprintf(title, sizeof(title), "%s", replay_clip_ != kLog ? "INSTANT REPLAY" : "REPLAY");
+    else if (c.req.xg_pct) std::snprintf(title, sizeof(title), "REPLAY   %s   xG %.2f", c.req.kind == 1 ? "SHOT" : "KEY PASS", c.req.xg_pct * 0.01);
+    else std::snprintf(title, sizeof(title), "REPLAY   %s", c.req.kind == 1 ? "SHOT" : "KEY PASS");
     fg->AddText(font, fs * 1.6f, ImVec2(p.x + 12.f * dpi_, p.y), IM_COL32(255, 255, 255, static_cast<int>(255 * alpha)),
                 title);
-    const char* hint = replay_key_ok_ ? "x0.5     Alt+R closes" : "x0.5     close it in the menu";
+    const char* hint = replay_key_ok_ ? "x0.5     click or Alt+R to close" : "x0.5     click to close";
     const ImVec2 hs = font->CalcTextSizeA(fs, FLT_MAX, 0.f, hint);
     fg->AddText(ImVec2(p.x + w - hs.x, p.y + 0.3f * fs), IM_COL32(200, 204, 210, static_cast<int>(230 * alpha)), hint);
     const ImVec2 ip(p.x, p.y + head);
     fg->AddImage(tex, ip, ImVec2(ip.x + w, ip.y + h), ImVec2(0, 0), ImVec2(1, 1),
                  IM_COL32(255, 255, 255, static_cast<int>(255 * alpha)));
-    // A shot or key pass: its line on the picture, as on the small replay.
-    const ThumbMeta& bm = c.meta[k];
-    Homography binv;
-    if (c.req.kind != 2 && bm.pitch_valid && bm.src_w && invert3(bm.h, binv.h)) {
-      float ax, ay, bx, by;
-      if (apply_homography(binv, c.req.sx, c.req.sy, ax, ay) && apply_homography(binv, c.req.ex, c.req.ey, bx, by)) {
-        const float sx = w / bm.src_w, sy = h / bm.src_h;
-        const ImU32 col = (kit_color(c.req.team == 2 ? 1 : 0) & 0x00FFFFFFu) | (static_cast<ImU32>(alpha * 230.f) << 24);
-        const ImVec2 a(ip.x + ax * sx, ip.y + ay * sy), b(ip.x + bx * sx, ip.y + by * sy);
-        fg->PushClipRect(ip, ImVec2(ip.x + w, ip.y + h), true);
-        fg->AddLine(a, b, col, 3.5f * dpi_);
-        fg->AddCircleFilled(b, 6.f * dpi_, col);
-        fg->PopClipRect();
-      }
-    }
+    // A shot or key pass: an arrow that runs with the ball, as on the small replay.
+    draw_action_arrow(fg, c, k, t, ip, w, h, alpha);
     const float prog = std::fmod(el, len) / len;
     fg->AddRectFilled(ImVec2(ip.x, ip.y + h + 3.f * dpi_), ImVec2(ip.x + w, ip.y + h + 6.f * dpi_),
                       IM_COL32(255, 255, 255, static_cast<int>(50 * alpha)));
@@ -1399,25 +1399,13 @@ void App::draw_replay() {
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
   ImGui::Begin("Mini replay", nullptr, kPanelFlags);
   const char* what = c.req.kind == 1 ? "shot" : c.req.kind == 0 ? "key pass" : "replay";
-  ImGui::Text("%s   x0.5%s", what, replay_clip_ == kLog ? "   from the replay log" : "");
+  if (c.req.kind != 2 && c.req.xg_pct)
+    ImGui::Text("%s   xG %.2f   x0.5%s", what, c.req.xg_pct * 0.01, replay_clip_ == kLog ? "   from the replay log" : "");
+  else
+    ImGui::Text("%s   x0.5%s", what, replay_clip_ == kLog ? "   from the replay log" : "");
   const ImVec2 p = ImGui::GetCursorScreenPos();
   ImGui::Image(tex, replay_sz_, ImVec2(0, 0), ImVec2(1, 1), ImVec4(1, 1, 1, alpha), ImVec4(0, 0, 0, 0));
-  const ThumbMeta& fm = c.meta[k];
-  Homography inv;
-  if (c.req.kind != 2 && fm.pitch_valid && fm.src_w && invert3(fm.h, inv.h)) {
-    const float sx = replay_sz_.x / fm.src_w, sy = replay_sz_.y / fm.src_h;
-    float ax, ay, bx, by;
-    if (apply_homography(inv, c.req.sx, c.req.sy, ax, ay) && apply_homography(inv, c.req.ex, c.req.ey, bx, by)) {
-      auto* dl = ImGui::GetWindowDrawList();
-      dl->PushClipRect(p, ImVec2(p.x + replay_sz_.x, p.y + replay_sz_.y), true);
-      const ImU32 col = (kit_color(c.req.team == 2 ? 1 : 0) & 0x00FFFFFFu) |
-                        (static_cast<ImU32>(alpha * 230.f) << 24);
-      const ImVec2 a(p.x + ax * sx, p.y + ay * sy), b(p.x + bx * sx, p.y + by * sy);
-      dl->AddLine(a, b, col, 2.5f);
-      dl->AddCircleFilled(b, 4.f, col);
-      dl->PopClipRect();
-    }
-  }
+  draw_action_arrow(ImGui::GetWindowDrawList(), c, k, t, p, replay_sz_.x, replay_sz_.y, alpha);
   fade_vtx(ImGui::GetWindowDrawList(), 0, fade_stats_.a);  // it moves with the stats panel
   ImGui::End();
   ImGui::PopStyleVar();
@@ -1481,6 +1469,84 @@ void grad_quad(ImDrawList* dl, ImVec2 tl, ImVec2 tr, ImVec2 br, ImVec2 bl, ImU32
   dl->PrimWriteVtx(tr, uv, top);
   dl->PrimWriteVtx(br, uv, bot);
   dl->PrimWriteVtx(bl, uv, bot);
+}
+
+// A wide, see-through arrow along a polyline (p[n-1] is the tip): the shaft
+// widens and firms up toward the head, its edges feathered to nothing, so it
+// marks the path without hiding the ball, and a small error in the detected
+// path still falls inside it. wd is the width at the head.
+void soft_arrow(ImDrawList* dl, const ImVec2* p, int n, float wd, ImU32 col, float a) {
+  constexpr int kMaxPts = 32, kSteps = 24;
+  if (n < 2 || n > kMaxPts || a <= 0.01f) return;
+  float len[kMaxPts];
+  len[0] = 0.f;
+  for (int i = 1; i < n; ++i) len[i] = len[i - 1] + std::hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y);
+  const float L = len[n - 1];
+  if (L < 2.f) return;
+  auto at = [&](float s) {
+    s = std::clamp(s, 0.f, L);
+    int i = 1;
+    while (i < n - 1 && len[i] < s) ++i;
+    const float seg = len[i] - len[i - 1], f = seg > 0.f ? (s - len[i - 1]) / seg : 0.f;
+    return ImVec2(p[i - 1].x + (p[i].x - p[i - 1].x) * f, p[i - 1].y + (p[i].y - p[i - 1].y) * f);
+  };
+  const ImU32 rgb = col & ~IM_COL32_A_MASK;
+  auto c = [&](float k) { return rgb | (static_cast<ImU32>(std::clamp(k, 0.f, 1.f) * 255.f) << IM_COL32_A_SHIFT); };
+  const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+  const float head = std::min(1.8f * wd, 0.6f * L), hw = 1.1f * wd;
+  const float s_end = L - 0.7f * head;  // the shaft runs a little under the head
+  if (s_end > 1.f) {
+    // Four vertices across: edge (clear), inner, inner, edge (clear).
+    dl->PrimReserve(18 * kSteps, 4 * (kSteps + 1));
+    const auto base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+    for (int k = 0; k <= kSteps; ++k) {
+      const float u = static_cast<float>(k) / kSteps, s = u * s_end;
+      const ImVec2 q = at(s), q0 = at(s - 2.f), q1 = at(s + 2.f);
+      float tx = q1.x - q0.x, ty = q1.y - q0.y;
+      const float tl = std::hypot(tx, ty);
+      if (tl > 1e-3f) {
+        tx /= tl;
+        ty /= tl;
+      }
+      const float half = 0.5f * wd * (0.3f + 0.7f * u);
+      const ImU32 core = c(a * (0.1f + 0.9f * u));
+      const float nx = -ty, ny = tx;
+      dl->PrimWriteVtx(ImVec2(q.x - nx * half, q.y - ny * half), uv, rgb);
+      dl->PrimWriteVtx(ImVec2(q.x - nx * 0.4f * half, q.y - ny * 0.4f * half), uv, core);
+      dl->PrimWriteVtx(ImVec2(q.x + nx * 0.4f * half, q.y + ny * 0.4f * half), uv, core);
+      dl->PrimWriteVtx(ImVec2(q.x + nx * half, q.y + ny * half), uv, rgb);
+    }
+    for (int k = 0; k < kSteps; ++k)
+      for (int j = 0; j < 3; ++j) {
+        const auto i0 = static_cast<ImDrawIdx>(base + 4 * k + j), i1 = static_cast<ImDrawIdx>(i0 + 4);
+        dl->PrimWriteIdx(i0);
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(i0 + 1));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(i1 + 1));
+        dl->PrimWriteIdx(i0);
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(i1 + 1));
+        dl->PrimWriteIdx(i1);
+      }
+  }
+  // Head: a fan from its middle, firm there and fainter at the corners.
+  const ImVec2 tip = p[n - 1], b = at(L - head);
+  float dx = tip.x - b.x, dy = tip.y - b.y;
+  const float dl2 = std::hypot(dx, dy);
+  if (dl2 < 1e-3f) return;
+  dx /= dl2;
+  dy /= dl2;
+  const ImVec2 l(b.x - dy * hw, b.y + dx * hw), r(b.x + dy * hw, b.y - dx * hw);
+  const ImVec2 mid((tip.x + l.x + r.x) / 3.f, (tip.y + l.y + r.y) / 3.f);
+  const ImVec2 corner[3] = {tip, l, r};
+  dl->PrimReserve(9, 4);
+  const auto base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+  dl->PrimWriteVtx(mid, uv, c(a));
+  for (const ImVec2& v : corner) dl->PrimWriteVtx(v, uv, c(0.35f * a));
+  for (int j = 0; j < 3; ++j) {
+    dl->PrimWriteIdx(base);
+    dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + j));
+    dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + (j + 1) % 3));
+  }
+  dl->AddTriangle(tip, l, r, c(0.5f * a), 1.5f);
 }
 
 void pitch_bg(ImDrawList* dl, ImVec2 p, float w, float h, float alpha) {
@@ -1814,16 +1880,19 @@ void App::draw_news(float cw) {
   }
 }
 
-// One panel per stoppage, in turn: lineups, back lines, momentum, passes. A long
-// break (half time) moves on every 20 s.
+// One panel per stoppage, in turn: lineups, back lines, momentum, passes, win
+// probability, league table. A long break (half time) moves on every 20 s.
 void App::draw_dead_panel(float cw, float ch) {
-  constexpr int kDeadPanels = 4;
+  constexpr int kDeadPanels = 6;
   const TimeNs now = now_ns();
+  track_win();
   auto next_panel = [&](int from) {
     const bool ok[kDeadPanels] = {layer(kLayerLineup) && match_.lineup_ok != 0,
                                   layer(kLayerDefLine) && flow_.line.seen_s[0] + flow_.line.seen_s[1] >= 20.f,
                                   layer(kLayerMomentum) && flow_.max_bin >= 0,
-                                  layer(kLayerPassMap) && flow_.pass_n[0] + flow_.pass_n[1] >= 10};
+                                  layer(kLayerPassMap) && flow_.pass_n[0] + flow_.pass_n[1] >= 10,
+                                  layer(kLayerWinProb) && match_.teams_ok != 0,
+                                  layer(kLayerTable) && match_.table_n >= 2};
     for (int k = 0; k < kDeadPanels; ++k)
       if (ok[(from + k) % kDeadPanels]) return (from + k) % kDeadPanels;
     return -1;
@@ -1841,7 +1910,8 @@ void App::draw_dead_panel(float cw, float ch) {
     dead_panel_t0_ = pick == dead_panel_ ? now - 1000000000LL : now;
     dead_panel_ = pick;
   }
-  static constexpr std::uint32_t kBit[kDeadPanels] = {kLayerLineup, kLayerDefLine, kLayerMomentum, kLayerPassMap};
+  static constexpr std::uint32_t kBit[kDeadPanels] = {kLayerLineup, kLayerDefLine, kLayerMomentum,
+                                                      kLayerPassMap, kLayerWinProb, kLayerTable};
   if (dead_panel_ < 0 || !layer(kBit[dead_panel_])) {
     dead_panel_ = -1;
     return;
@@ -1860,7 +1930,9 @@ void App::draw_dead_panel(float cw, float ch) {
   if (dead_panel_ == 0) draw_lineup(w);
   else if (dead_panel_ == 1) draw_lines(w);
   else if (dead_panel_ == 2) draw_momentum(w);
-  else draw_passes(w);
+  else if (dead_panel_ == 3) draw_passes(w);
+  else if (dead_panel_ == 4) draw_winprob(w);
+  else draw_table(w);
   ImGui::End();
   ImGui::PopStyleVar();
 }
@@ -2176,9 +2248,295 @@ void App::draw_passes(float w) {
   ImGui::TextDisabled("last %d passes per team", kFlowPasses);
 }
 
+// The pass or shot of a replay clip at clip time t (video clock): nothing
+// before the ball leaves, then an arrow whose head runs with the ball, held a
+// moment after it arrives, then fading. Through the pitch fit of frame k, or
+// the nearest frame that has one.
+void App::draw_action_arrow(ImDrawList* dl, const ClipBuffer& c, int k, float t, ImVec2 ip, float w, float h,
+                            float alpha) {
+  if (c.req.kind == 2 || c.n <= 0) return;
+  auto fit = [&](int i) { return c.meta[i].pitch_valid && c.meta[i].src_w && c.meta[i].src_h; };
+  int f = std::clamp(k, 0, c.n - 1);
+  while (f >= 0 && !fit(f)) --f;
+  if (f < 0)
+    for (f = k + 1; f < c.n && !fit(f); ++f) {
+    }
+  if (f < 0 || f >= c.n) return;
+  const ThumbMeta& m = c.meta[f];
+  Homography inv;
+  if (!invert3(m.h, inv.h)) return;
+  const float dist = std::hypot(c.req.ex - c.req.sx, c.req.ey - c.req.sy);
+  const float flight = c.req.flight_s > 0.05f ? c.req.flight_s
+                                               : std::clamp(dist / (c.req.kind == 1 ? 22.f : 14.f), 0.3f, 2.5f);
+  const float t1 = c.req.t_s, t0 = t1 - flight;
+  if (t < t0) return;
+  const float u = std::min(1.f, (t - t0) / flight);
+  const float run = 1.f - std::pow(1.f - u, 1.4f);  // the ball slows a little
+  const float fade = t <= t1 + 0.4f ? 1.f : std::max(0.f, 1.f - (t - t1 - 0.4f) / 1.2f);
+  if (fade <= 0.f) return;
+  constexpr int kPts = 16;  // along the pitch, so the path bends with the perspective
+  ImVec2 pts[kPts];
+  int n = 0;
+  const float sx = w / m.src_w, sy = h / m.src_h;
+  for (int i = 0; i < kPts; ++i) {
+    const float v = run * static_cast<float>(i) / (kPts - 1);
+    float ix, iy;
+    if (!apply_homography(inv, c.req.sx + (c.req.ex - c.req.sx) * v, c.req.sy + (c.req.ey - c.req.sy) * v, ix, iy))
+      continue;
+    pts[n++] = ImVec2(ip.x + ix * sx, ip.y + iy * sy);
+  }
+  if (n < 2) return;
+  dl->PushClipRect(ip, ImVec2(ip.x + w, ip.y + h), true);
+  soft_arrow(dl, pts, n, std::clamp(w * 0.024f, 7.f, 28.f), kit_color(c.req.team == 2 ? 1 : 0), 0.42f * alpha * fade);
+  dl->PopClipRect();
+}
+
+// Live odds: the pre-match goal means (from the odds, else an average
+// match), the score, the time left, the vision xG and red cards.
+Outcome App::win_now() {
+  if (match_.odds_ok) {
+    if (match_.odds_p[0] != pre_fit_[0] || match_.odds_p[1] != pre_fit_[1] || match_.odds_p[2] != pre_fit_[2]) {
+      fit_goal_means(match_.odds_p, pre_lh_, pre_la_);
+      std::copy(match_.odds_p, match_.odds_p + 3, pre_fit_);
+    }
+  } else if (pre_fit_[0] >= 0.f) {
+    pre_lh_ = kWinPriorHome;
+    pre_la_ = kWinPriorAway;
+    pre_fit_[0] = pre_fit_[1] = pre_fit_[2] = -1.f;
+  }
+  const TeamStats& ts = last_team_stats_;
+  WinInput in;
+  in.pre_h = pre_lh_;
+  in.pre_a = pre_la_;
+  in.minute = match_.prov_state == 3 ? 1000.f : match_.clock_ms >= 0 ? static_cast<float>(match_.clock_ms) / 60000.f : 0.f;
+  in.goals_h = std::max<int>(0, match_.team[0].score);
+  in.goals_a = std::max<int>(0, match_.team[1].score);
+  in.xg_h = ts.xg[0];
+  in.xg_a = ts.xg[1];
+  in.seen_min = (ts.poss_s[0] + ts.poss_s[1]) / 60.f;
+  in.reds_h = match_.cards_of(0, kCardRed);
+  in.reds_a = match_.cards_of(1, kCardRed);
+  return live_outcome(in);
+}
+
+// One sample a match minute for the win probability chart.
+void App::track_win() {
+  if (match_.event_id != wp_event_) {
+    wp_event_ = match_.event_id;
+    std::memset(wp_hist_, 0, sizeof(wp_hist_));
+  }
+  if (!match_.teams_ok || match_.clock_ms < 0) return;
+  const int bin = std::clamp(match_.clock_ms / 60000, 0, kFlowBins - 1);
+  const Outcome o = win_now();
+  wp_hist_[bin][0] = static_cast<std::uint8_t>(1 + std::lround(o.home * 100.f));
+  wp_hist_[bin][1] = static_cast<std::uint8_t>(1 + std::lround(o.away * 100.f));
+}
+
+// Win / draw / win now, the pre-match line, and how it has moved.
+void App::draw_winprob(float w) {
+  const float alpha = ImGui::GetStyle().Alpha;
+  const Outcome o = win_now();
+  ImGui::TextUnformatted("Win probability");
+  ImGui::SameLine();
+  if (match_.odds_ok)
+    ImGui::TextDisabled("%s odds before kick-off, then score, time, xG and red cards", match_.odds_by[0] ? match_.odds_by : "bookmaker");
+  else
+    ImGui::TextDisabled("no bookmaker odds: an average match, then score, time, xG and red cards");
+  auto* dl = ImGui::GetWindowDrawList();
+  ImFont* font = ImGui::GetFont();
+  const float fs = ImGui::GetFontSize();
+  const ImU32 draw_col = IM_COL32(96, 102, 112, 255);
+  // The bar: home, draw, away, each labelled inside when it fits.
+  auto bar = [&](float y_h, float fsz, const float p[3], bool labels) {
+    const ImVec2 q = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(w, y_h));
+    const ImU32 cols[3] = {kit_color(0), draw_col, kit_color(1)};
+    float x = q.x;
+    for (int i = 0; i < 3; ++i) {
+      const float sw = w * p[i];
+      const ImDrawFlags rf = i == 0 ? ImDrawFlags_RoundCornersLeft : i == 2 ? ImDrawFlags_RoundCornersRight : ImDrawFlags_RoundCornersNone;
+      dl->AddRectFilled(ImVec2(x, q.y), ImVec2(x + sw, q.y + y_h), with_alpha(cols[i], alpha), 4.f, rf);
+      if (labels) {
+        char lab[24];
+        std::snprintf(lab, sizeof(lab), "%s %.0f%%", i == 1 ? "Draw" : code(i == 0 ? 0 : 1), 100.0 * p[i]);
+        ImVec2 ls = font->CalcTextSizeA(fsz, FLT_MAX, 0.f, lab);
+        if (ls.x + 8.f > sw) {
+          std::snprintf(lab, sizeof(lab), "%.0f%%", 100.0 * p[i]);
+          ls = font->CalcTextSizeA(fsz, FLT_MAX, 0.f, lab);
+        }
+        if (ls.x + 6.f <= sw)
+          dl->AddText(font, fsz, ImVec2(x + 0.5f * (sw - ls.x), q.y + 0.5f * (y_h - ls.y)), with_alpha(ink_on(cols[i]), alpha), lab);
+      }
+      x += sw;
+    }
+  };
+  const float now_p[3] = {o.home, o.draw, o.away};
+  bar(fs * 2.f, fs * 1.15f, now_p, true);
+  if (match_.odds_ok) {
+    ImGui::TextDisabled("before kick-off   %s %.0f%%   draw %.0f%%   %s %.0f%%", code(0), 100.0 * match_.odds_p[0],
+                        100.0 * match_.odds_p[1], code(1), 100.0 * match_.odds_p[2]);
+    bar(std::max(4.f, fs * 0.35f), fs, match_.odds_p, false);
+  }
+  // Each side's chance by minute, once there are two samples.
+  int last = -1, count = 0;
+  for (int b = 0; b < kFlowBins; ++b)
+    if (wp_hist_[b][0]) {
+      last = b;
+      ++count;
+    }
+  if (count < 2) return;
+  ImGui::Spacing();
+  const float sm_fs = std::max(10.f, fs * 0.85f);
+  const float h = std::clamp(w * 0.22f, 90.f, 160.f);
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(ImVec2(w, h));
+  dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), with_alpha(IM_COL32(10, 12, 16, 210), alpha), 4.f);
+  const float x0 = p.x + 30.f, x1 = p.x + w - 8.f, y0 = p.y + 6.f, y1 = p.y + h - sm_fs - 6.f;
+  const int xmax = last < 45 ? 45 : last < 90 ? 90 : (last + 5) / 5 * 5;
+  auto X = [&](float m) { return x0 + m / static_cast<float>(xmax) * (x1 - x0); };
+  auto Y = [&](float pct) { return y1 - pct / 100.f * (y1 - y0); };
+  const ImU32 grid = with_alpha(IM_COL32(255, 255, 255, 40), alpha), ink = with_alpha(IM_COL32(200, 204, 210, 255), alpha);
+  for (int pct = 0; pct <= 100; pct += 50) {
+    dl->AddLine(ImVec2(x0, Y(static_cast<float>(pct))), ImVec2(x1, Y(static_cast<float>(pct))), grid);
+    char lab[8];
+    std::snprintf(lab, sizeof(lab), "%d%%", pct);
+    dl->AddText(font, sm_fs, ImVec2(p.x + 3.f, Y(static_cast<float>(pct)) - 0.5f * sm_fs), ink, lab);
+  }
+  for (int m = 0; m <= xmax; m += 15) {
+    char lab[8];
+    std::snprintf(lab, sizeof(lab), "%d'", m);
+    const ImVec2 ls = font->CalcTextSizeA(sm_fs, FLT_MAX, 0.f, lab);
+    dl->AddText(font, sm_fs, ImVec2(std::clamp(X(static_cast<float>(m)) - 0.5f * ls.x, x0, x1 - ls.x), y1 + 3.f), ink, lab);
+  }
+  for (int side = 0; side < 2; ++side) {
+    ImVec2 prev(-1.f, 0.f);
+    const ImU32 col = with_alpha(kit_color(side), alpha);
+    for (int b = 0; b <= last; ++b) {
+      if (!wp_hist_[b][side]) continue;
+      const ImVec2 q(X(static_cast<float>(b) + 0.5f), Y(static_cast<float>(wp_hist_[b][side] - 1)));
+      if (prev.x >= 0.f) {
+        dl->AddLine(prev, q, with_alpha(IM_COL32(255, 255, 255, 200), alpha), 4.f);
+        dl->AddLine(prev, q, col, 2.5f);
+      }
+      prev = q;
+    }
+    if (prev.x >= 0.f) dl->AddCircleFilled(prev, 3.5f, col);
+  }
+}
+
+// The league table: as it is, or, while the match is on, as it stands with
+// this score (moves shown). A long table shows the top and the rows around
+// both teams.
+void App::draw_table(float w) {
+  struct Row {
+    TableRow r;
+    int was = 0;   // provider rank
+    int side = -1;  // 0 home, 1 away
+  };
+  Row rows[kTableMax];
+  const int n = std::min<int>(match_.table_n, kTableMax);
+  for (int i = 0; i < n; ++i) {
+    rows[i].r = match_.table[i];
+    rows[i].was = match_.table[i].rank;
+    for (int t = 0; t < 2; ++t)
+      if ((match_.team[t].provider_id && rows[i].r.id == match_.team[t].provider_id) ||
+          (!rows[i].r.id && std::strcmp(rows[i].r.name, match_.team[t].name) == 0))
+        rows[i].side = t;
+  }
+  const int gh = match_.team[0].score, ga = match_.team[1].score;
+  const bool live = match_.prov_state != 3 && match_.clock_ms >= 0 && gh >= 0 && ga >= 0;
+  if (live) {
+    for (int i = 0; i < n; ++i) {
+      if (rows[i].side < 0) continue;
+      TableRow& r = rows[i].r;
+      const int f = rows[i].side == 0 ? gh : ga, a = rows[i].side == 0 ? ga : gh;
+      r.played = static_cast<std::uint8_t>(r.played + 1);
+      r.gd = static_cast<std::int16_t>(r.gd + f - a);
+      r.pts = static_cast<std::int16_t>(r.pts + (f > a ? 3 : f == a ? 1 : 0));
+      (f > a ? r.w : f == a ? r.d : r.l)++;
+    }
+    std::stable_sort(rows, rows + n, [](const Row& x, const Row& y) {
+      if (x.r.pts != y.r.pts) return x.r.pts > y.r.pts;
+      if (x.r.gd != y.r.gd) return x.r.gd > y.r.gd;
+      return x.was < y.was;
+    });
+  }
+  ImGui::TextUnformatted("League table");
+  ImGui::SameLine();
+  ImGui::TextDisabled("%s", match_.table_name);
+  if (live) {
+    ImGui::SameLine();
+    ImGui::TextColored(ImVec4(0.3f, 0.85f, 0.45f, 1.f), "LIVE  as it stands");
+  }
+  // Which rows: all of a short table; else the top four and two either side of each team.
+  bool show[kTableMax]{};
+  for (int i = 0; i < n; ++i) {
+    show[i] = n <= 20 || i < 4;
+    if (rows[i].side >= 0)
+      for (int j = std::max(0, i - 2); j <= std::min(n - 1, i + 2); ++j) show[j] = true;
+  }
+  const ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_PadOuterX;
+  if (!ImGui::BeginTable("table", live ? 9 : 8, flags)) return;
+  const float name_w = std::clamp(w * 0.38f, 120.f, 260.f);
+  ImGui::TableSetupColumn("#");
+  ImGui::TableSetupColumn("Team", ImGuiTableColumnFlags_WidthFixed, name_w);
+  for (const char* h : {"P", "W", "D", "L", "GD", "Pts"}) ImGui::TableSetupColumn(h);
+  if (live) ImGui::TableSetupColumn("");
+  ImGui::TableHeadersRow();
+  const float alpha = ImGui::GetStyle().Alpha;
+  auto* dl = ImGui::GetWindowDrawList();
+  for (int i = 0; i < n; ++i) {
+    if (!show[i]) {
+      if (i > 0 && show[i - 1]) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("...");
+      }
+      continue;
+    }
+    const Row& row = rows[i];
+    const TableRow& r = row.r;
+    ImGui::TableNextRow();
+    if (row.side >= 0) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, with_alpha(kit_color(row.side), 0.45f * alpha));
+    ImGui::TableNextColumn();
+    ImGui::Text("%d", live ? i + 1 : r.rank);
+    ImGui::TableNextColumn();
+    if (row.side >= 0) ImGui::TextUnformatted(r.name);
+    else ImGui::TextColored(ImVec4(0.82f, 0.84f, 0.87f, 1.f), "%s", r.name);
+    ImGui::TableNextColumn();
+    ImGui::Text("%u", r.played);
+    ImGui::TableNextColumn();
+    ImGui::Text("%u", r.w);
+    ImGui::TableNextColumn();
+    ImGui::Text("%u", r.d);
+    ImGui::TableNextColumn();
+    ImGui::Text("%u", r.l);
+    ImGui::TableNextColumn();
+    ImGui::Text("%+d", r.gd);
+    ImGui::TableNextColumn();
+    ImGui::Text("%d", r.pts);
+    if (live) {
+      ImGui::TableNextColumn();
+      const int move = row.was - (i + 1);  // places up
+      if (move != 0) {
+        const ImVec2 q = ImGui::GetCursorScreenPos();
+        const float s = ImGui::GetTextLineHeight(), cx = q.x + 0.4f * s, cy = q.y + 0.5f * s, hs = 0.28f * s;
+        const ImU32 col = move > 0 ? IM_COL32(70, 210, 110, 255) : IM_COL32(235, 80, 80, 255);
+        if (move > 0) dl->AddTriangleFilled(ImVec2(cx, cy - hs), ImVec2(cx + hs, cy + hs), ImVec2(cx - hs, cy + hs), with_alpha(col, alpha));
+        else dl->AddTriangleFilled(ImVec2(cx - hs, cy - hs), ImVec2(cx + hs, cy - hs), ImVec2(cx, cy + hs), with_alpha(col, alpha));
+        ImGui::Dummy(ImVec2(0.8f * s, s));
+        ImGui::SameLine(0.f, 2.f);
+        ImGui::Text("%d", std::abs(move));
+      }
+    }
+  }
+  ImGui::EndTable();
+}
+
 // --demo-flow: a made-up match, so the M18 pieces can be seen (and checked)
 // without one. Four seconds each: an attack with pop-ups and the goal banner,
-// then the four dead-ball panels with play between them.
+// then the six dead-ball panels with play between them.
 void App::demo_flow() {
   const TimeNs now = now_ns();
   if (demo_t0_ == 0) {
@@ -2211,6 +2569,7 @@ void App::demo_flow() {
       std::snprintf(ti.formation, sizeof(ti.formation), "%s", forms[t]);
       ti.color = cols[t];
       ti.has_color = 1;
+      ti.provider_id = static_cast<std::uint32_t>(901 + t);
       ti.score = static_cast<std::int16_t>(t == 0 ? 2 : 1);
       ti.n = 11;
       for (int i = 0; i < 11; ++i) {
@@ -2222,6 +2581,43 @@ void App::demo_flow() {
         pl.starter = 1;
         pl.place = static_cast<std::uint8_t>(i + 1);
       }
+    }
+    // Odds, a table, and the win probability so far: goals at 8', 50', 62'.
+    m.odds_ok = 1;
+    m.odds_p[0] = 0.46f;
+    m.odds_p[1] = 0.27f;
+    m.odds_p[2] = 0.27f;
+    std::snprintf(m.odds_by, sizeof(m.odds_by), "Demo");
+    std::snprintf(m.table_name, sizeof(m.table_name), "Demo League");
+    static constexpr const char* kClubs[10] = {"Westport", "Eastbrook", "Hillcrest", "Northfield", "Riverside",
+                                               "Southgate", "Lakeview", "Oldtown", "Bayside", "Kingsmere"};
+    m.table_n = 10;
+    for (int i = 0; i < 10; ++i) {
+      TableRow& r = m.table[i];
+      std::snprintf(r.name, sizeof(r.name), "%s", kClubs[i]);
+      r.id = i == 3 ? 901u : i == 1 ? 902u : 100u + static_cast<std::uint32_t>(i);
+      r.rank = static_cast<std::uint8_t>(i + 1);
+      r.played = 14;
+      r.pts = static_cast<std::int16_t>(31 - 2 * i + (i == 3 ? 1 : 0));  // the win lifts NOR a place
+      r.w = static_cast<std::uint8_t>(r.pts / 3);
+      r.d = static_cast<std::uint8_t>(r.pts - 3 * r.w);
+      r.l = static_cast<std::uint8_t>(14 - r.w - r.d);
+      r.gd = static_cast<std::int16_t>(12 - 3 * i);
+    }
+    wp_event_ = m.event_id;
+    std::memset(wp_hist_, 0, sizeof(wp_hist_));
+    float lh, la;
+    fit_goal_means(m.odds_p, lh, la);
+    for (int b = 0; b < 63; ++b) {
+      WinInput in;
+      in.pre_h = lh;
+      in.pre_a = la;
+      in.minute = static_cast<float>(b);
+      in.goals_h = (b >= 8) + (b >= 62);
+      in.goals_a = b >= 50;
+      const Outcome o = live_outcome(in);
+      wp_hist_[b][0] = static_cast<std::uint8_t>(1 + std::lround(o.home * 100.f));
+      wp_hist_[b][1] = static_cast<std::uint8_t>(1 + std::lround(o.away * 100.f));
     }
     FlowSnapshot& f = flow_;
     f = {};
@@ -2260,7 +2656,7 @@ void App::demo_flow() {
     }
   }
   const float el = static_cast<float>(now - demo_t0_) * 1e-9f;
-  const int step = static_cast<int>(el / 4.f) % 8;
+  const int step = static_cast<int>(el / 4.f) % 12;  // six dead-ball panels with play between
   const bool dead = step % 2 == 1;
   if (step != demo_step_) {
     demo_step_ = step;
@@ -2314,6 +2710,8 @@ void App::draw_layer_toggles(Config& cfg) {
       {"Pass map", kLayerPassMap, "Each team's passes as arrows, when the ball is out of play."},
       {"Auto-play key moments", kLayerReplayAuto, "Off: shots and key passes still go to the replay log."},
       {"Card / sub pop-ups", kLayerBookings, "A note at the top for each card and substitution."},
+      {"Win probability", kLayerWinProb, "Each side's chance of winning, from the pre-match odds and the match so far, when the ball is out of play."},
+      {"League table", kLayerTable, "The league table, live with the current score, when the ball is out of play."},
   };
   bool changed = false;
   if (ImGui::BeginTable("layers", 2)) {
@@ -2355,6 +2753,14 @@ void App::draw_replays_tab(Config& cfg) {
     pipe_->config().store(cfg);
   }
   ImGui::SetItemTooltip("More frames: smoother replays, a little more work per frame. New clips use it.");
+  float kp_xg = cfg.replay_kp_min_xg;
+  ImGui::SetNextItemWidth(160.f * dpi_);
+  if (ImGui::SliderFloat("key pass min xG", &kp_xg, 0.f, 1.f, "%.2f")) {
+    cfg.replay_kp_min_xg = kp_xg;
+    ++cfg.version;
+    pipe_->config().store(cfg);
+  }
+  ImGui::SetItemTooltip("Only key passes worth this much xG or more get a replay. Shots always do.");
   if (!cfg.mini_replay) ImGui::TextColored(ImVec4(1.f, 0.6f, 0.2f, 1.f), "Mini replay is off, so nothing is being saved.");
   else if (pipe_->replay_over_budget.load(std::memory_order_relaxed))
     ImGui::TextColored(ImVec4(1.f, 0.6f, 0.2f, 1.f), "Paused: the PC is over its frame budget.");
@@ -2499,7 +2905,7 @@ void App::draw_detector_pick() {
   }
 }
 
-// The data provider: profiles/provider.txt ("espn" or "goalapi"). The GOAL
+// The data provider: profiles/provider.txt ("espn", "goalapi" or "none"). The GOAL
 // API key only from the GOAL_API_KEY environment variable: the process's,
 // else the user's saved one (HKCU\Environment), so a key set with setx
 // works without a new login.
@@ -2532,7 +2938,7 @@ void App::load_provider() {
     std::string pick;
     std::ifstream in(kProviderPick);
     in >> pick;
-    provider_ = pick == "goalapi" ? 1 : 0;
+    provider_ = pick == "goalapi" ? 1 : pick == "none" ? 2 : 0;
   }
   if (!goal_key_[0]) std::snprintf(goal_key_, sizeof(goal_key_), "%s", goal_key_from_env().c_str());
 }
@@ -2541,12 +2947,16 @@ void App::load_provider() {
 // come from. Fixed for a session, like the model.
 void App::draw_provider_pick() {
   load_provider();  // until a key is found, looked for again each frame
-  static const char* kNames[] = {"ESPN", "GOAL API"};
+  static const char* kNames[] = {"ESPN", "GOAL API", "Highlights (no provider)"};
   ImGui::SetNextItemWidth(-1);
-  if (ImGui::Combo("##provider", &provider_, kNames, 2)) {
+  if (ImGui::Combo("##provider", &provider_, kNames, 3)) {
     std::error_code ec;
     std::filesystem::create_directories("profiles", ec);
-    std::ofstream(kProviderPick) << (provider_ == 1 ? "goalapi" : "espn");
+    std::ofstream(kProviderPick) << (provider_ == 1 ? "goalapi" : provider_ == 2 ? "none" : "espn");
+  }
+  if (provider_ == 2) {
+    ImGui::TextDisabled("No fixtures, lineups or live score: teams and score from the scorebug.");
+    return;
   }
   if (provider_ != 1) return;
   ImGui::AlignTextToFramePadding();
@@ -3197,8 +3607,11 @@ void App::start_services() {
   std::string key = goal_key_;
   while (!key.empty() && (key.back() == ' ' || key.back() == '\n' || key.back() == '\r')) key.pop_back();
   while (!key.empty() && key.front() == ' ') key.erase(key.begin());
-  const DataProvider prov = provider_ == 1 ? DataProvider::GoalApi : DataProvider::Espn;
-  log_line(prov == DataProvider::GoalApi ? (key.empty() ? "data: GOAL API (no key)" : "data: GOAL API") : "data: ESPN");
+  const DataProvider prov =
+      provider_ == 1 ? DataProvider::GoalApi : provider_ == 2 ? DataProvider::None : DataProvider::Espn;
+  log_line(prov == DataProvider::GoalApi ? (key.empty() ? "data: GOAL API (no key)" : "data: GOAL API")
+           : prov == DataProvider::None  ? "data: none (highlights)"
+                                         : "data: ESPN");
   services_ = std::make_unique<Services>(*pipe_, prov, key);
   services_->start();
   if (args_.match_spec.empty()) return;
@@ -3248,11 +3661,17 @@ void App::set_view_interactive(bool on) {
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
+// The overlay takes clicks while the menu is open (team and calibration
+// clicks) and while the big replay is up (a click anywhere closes it).
+void App::update_view_input() {
+  if (shell()) set_view_interactive(pipe_ != nullptr && (menu_open_ || (replay_clip_ >= 0 && cur_big_)));
+}
+
 void App::set_menu(bool open) {
   if (!shell() || !control_hwnd_) return;
   menu_open_ = open;
   if (!open) calib_mode_ = false;
-  set_view_interactive(open && pipe_ != nullptr);
+  update_view_input();
   if (open) {
     profiles_.clear();
     std::error_code ec;
@@ -3328,8 +3747,8 @@ void App::place_menu() {
 
 void App::on_view_click(int x, int y, bool right) {
   if (!pipe_ || !have_frame_ || view_scale_ <= 0.f) return;
-  if (cur_big_ && x >= big_pos_.x && y >= big_pos_.y && x <= big_pos_.x + big_sz_.x && y <= big_pos_.y + big_sz_.y) {
-    big_replay_ = false;  // a click on the big replay closes it
+  if (cur_big_ && replay_clip_ >= 0) {
+    big_replay_ = false;  // a click anywhere, on the big replay or off it, closes it
     return;
   }
   const float fx = (static_cast<float>(x) - view_ox_) / view_scale_;

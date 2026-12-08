@@ -344,15 +344,17 @@ void Pipeline::update_possession(FrameSlot& slot) {
     for (int k = 0; k < n; ++k) {
       log_event(evs[k]);
       if (evs[k].type == EventType::Shot) {
-        request_clip(play_t_s_, &evs[k], 1);
         const float xg = events_.last_shot_xg();
+        request_clip(play_t_s_, &evs[k], 1, xg);
         flow_.shot(evs[k].team, xg);
         push_feed(FeedKind::Shot, evs[k].team, xg);
         ocr_fast_until_ = last_track_t_ns_ + 40000000000LL;  // a goal may follow
       } else if (evs[k].type == EventType::Pass) {
         const bool ok = evs[k].result == EventResult::Success;
         flow_.pass(evs[k].team, evs[k].sx, evs[k].sy, evs[k].ex, evs[k].ey, ok, ep.attack_dir >= 0 ? 1 : -1);
-        if (key && ok) request_clip(play_t_s_, &evs[k], 0);
+        // Only a chance worth replaying: at least replay_kp_min_xg.
+        if (key && ok && events_.last_key_xg() >= cfg.replay_kp_min_xg)
+          request_clip(play_t_s_, &evs[k], 0, events_.last_key_xg());
       }
     }
     for (std::uint8_t t = 1; t <= 2; ++t) {
@@ -827,18 +829,21 @@ void Pipeline::write_key(const FrameSlot& slot, const Config& cfg) noexcept {
   key_ring_.write(m);
 }
 
-void Pipeline::request_clip(float t_s, const Event* e, std::uint8_t kind) noexcept {
+void Pipeline::request_clip(float t_s, const Event* e, std::uint8_t kind, float xg) noexcept {
   const Config cfg = config_.load();
   if (!cfg.mini_replay || replay_over_budget.load(std::memory_order_relaxed)) return;
   ClipReq r;
   r.t_s = t_s - vid_lag_s_;  // the play clock runs inference latency behind the video
   r.kind = kind;
+  r.xg_pct = static_cast<std::uint8_t>(std::clamp(std::lround(xg * 100.f), 0L, 100L));
   if (e) {
     r.sx = e->sx;
     r.sy = e->sy;
     r.ex = e->ex;
     r.ey = e->ey;
     r.team = e->team;
+    if (e->match_ms_end > e->match_ms_start)
+      r.flight_s = std::min(3.f, static_cast<float>(e->match_ms_end - e->match_ms_start) * 1e-3f);
   }
   clip_req_.try_push(r);  // full: the clip is skipped
 }
@@ -1117,8 +1122,8 @@ void Pipeline::update_play(FrameSlot& slot, const Config& cfg) {
           flow_dirty_ = true;
         }
         if (evs[k].type != EventType::Shot) continue;
-        request_clip(play_t_s_, &evs[k], 1);  // shot ending in a dead ball
         const float xg = events_.last_shot_xg();
+        request_clip(play_t_s_, &evs[k], 1, xg);  // shot ending in a dead ball
         flow_.set_bin(flow_bin());
         flow_.shot(evs[k].team, xg);
         flow_dirty_ = true;

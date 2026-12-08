@@ -2,11 +2,13 @@
 
 #include "touchfc/match_info.hpp"
 #include "touchfc/provider_check.hpp"
+#include "touchfc/win_prob.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +135,81 @@ inline bool parse_scoreboard(const std::string& text, std::uint32_t team_a, std:
   return false;
 }
 
+// Summary odds[0] (checked December 2026): homeTeamOdds / awayTeamOdds /
+// drawOdds .moneyLine, American. Taken once, so an in-play price never
+// replaces the pre-match one the live model starts from.
+inline void parse_odds(const detail::json& j, MatchInfo& m) {
+  if (m.odds_ok) return;
+  const auto& odds = j.value("odds", detail::json::array());
+  if (!odds.is_array() || odds.empty() || !odds[0].is_object()) return;
+  const auto& o = odds[0];
+  auto ml = [&](const char* key) {
+    const auto& side = o.value(key, detail::json::object());
+    const auto it = side.find("moneyLine");
+    return it != side.end() && it->is_number() ? moneyline_prob(it->get<float>()) : 0.f;
+  };
+  const float p[3] = {ml("homeTeamOdds"), ml("drawOdds"), ml("awayTeamOdds")};
+  const float s = p[0] + p[1] + p[2];
+  if (p[0] <= 0.f || p[1] <= 0.f || p[2] <= 0.f || s < 0.9f) return;
+  for (int k = 0; k < 3; ++k) m.odds_p[k] = p[k] / s;
+  detail::copy(m.odds_by, sizeof(m.odds_by), o.value("provider", detail::json::object()), "name");
+  m.odds_ok = 1;
+}
+
+// Summary standings.groups[].standings.entries[]: team, id, stats by name.
+// The group holding one of this match's teams, else the first.
+inline void parse_table(const detail::json& j, MatchInfo& m) {
+  const auto& st = j.value("standings", detail::json::object());
+  const auto& groups = st.value("groups", detail::json::array());
+  if (!groups.is_array() || groups.empty()) return;
+  auto has_team = [&](const detail::json& g) {
+    for (const auto& e : g.value("standings", detail::json::object()).value("entries", detail::json::array())) {
+      const std::uint32_t id = detail::to_u32(e, "id");
+      if (id && (id == m.team[0].provider_id || id == m.team[1].provider_id)) return true;
+    }
+    return false;
+  };
+  const detail::json* pick = &groups[0];
+  for (const auto& g : groups)
+    if (has_team(g)) {
+      pick = &g;
+      break;
+    }
+  if (!pick->is_object()) return;
+  const auto& es = pick->value("standings", detail::json::object()).value("entries", detail::json::array());
+  int n = 0;
+  for (const auto& e : es) {
+    if (n >= kTableMax) break;
+    TableRow r;
+    detail::copy(r.name, sizeof(r.name), e, "team");
+    r.id = detail::to_u32(e, "id");
+    for (const auto& s : e.value("stats", detail::json::array())) {
+      const auto it = s.find("value");
+      if (it == s.end() || !it->is_number()) continue;
+      const int v = static_cast<int>(std::lround(it->get<double>()));
+      const std::string name = s.value("name", "");
+      auto u8 = [](int x) { return static_cast<std::uint8_t>(std::clamp(x, 0, 255)); };
+      if (name == "rank") r.rank = u8(v);
+      else if (name == "gamesPlayed") r.played = u8(v);
+      else if (name == "wins") r.w = u8(v);
+      else if (name == "ties") r.d = u8(v);
+      else if (name == "losses") r.l = u8(v);
+      else if (name == "pointDifferential") r.gd = static_cast<std::int16_t>(v);
+      else if (name == "points") r.pts = static_cast<std::int16_t>(v);
+    }
+    if (!r.name[0]) continue;
+    if (!r.rank) r.rank = static_cast<std::uint8_t>(n + 1);
+    m.table[n++] = r;
+  }
+  if (n < 2) return;
+  m.table_n = static_cast<std::uint8_t>(n);
+  std::string title = st.value("header", "");
+  if (title.empty()) title = pick->value("header", "");
+  const auto cut = title.rfind(" Standings");
+  if (cut != std::string::npos) title.resize(cut);
+  std::snprintf(m.table_name, sizeof(m.table_name), "%s", title.c_str());
+}
+
 // Lineups (rosters with starters, once posted) and post-match team stats.
 inline bool parse_summary(const std::string& text, MatchInfo& m) {
   const auto j = detail::parse(text);
@@ -175,6 +252,8 @@ inline bool parse_summary(const std::string& text, MatchInfo& m) {
       else if (name == "totalShots") ps.shots = std::atoi(v.c_str());
     }
   }
+  parse_odds(j, m);
+  parse_table(j, m);
   return true;
 }
 

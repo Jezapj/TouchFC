@@ -118,6 +118,10 @@ void Services::publish() {
 }
 
 void Services::load_teams() {
+  if (provider_ == DataProvider::None) {
+    status("highlights: no data provider, teams and score from the scorebug");
+    return;
+  }
   std::string body, err;
   std::string league;
   {
@@ -183,6 +187,7 @@ void Services::identify(std::uint32_t home, std::uint32_t away, MatchSource src)
 
 // Season stats and availability per team (merged into the lineup once out).
 void Services::fetch_rosters() {
+  if (provider_ == DataProvider::None) return;
   const std::string league = this->league();
   for (int s = 0; s < 2; ++s) {
     if (!m_.team[s].provider_id) continue;
@@ -217,6 +222,7 @@ const std::string& Services::goal_key(std::uint32_t id) const {
 
 std::vector<espn::TeamEntry> Services::fetch_teams(const std::string& league) {
   std::vector<espn::TeamEntry> list;
+  if (provider_ == DataProvider::None) return list;
   std::string body, err;
   if (provider_ == DataProvider::GoalApi) {
     const std::string id = goal_league(league);
@@ -241,6 +247,7 @@ std::vector<espn::TeamEntry> Services::fetch_teams(const std::string& league) {
 // (GOAL API: its id string, and form from each team's results).
 bool Services::fetch_fixture(const std::string& league, std::uint32_t home, std::uint32_t away, MatchInfo& m,
                              bool keep) {
+  if (provider_ == DataProvider::None) return false;
   if (provider_ == DataProvider::GoalApi) {
     const std::string hk = goal_key(home), ak = goal_key(away);
     if (hk.empty() || ak.empty()) return false;
@@ -297,6 +304,7 @@ bool Services::fetch_fixture(const std::string& league, std::uint32_t home, std:
 // The provider's scoring plays now, in match order (fresh).
 std::vector<GoalInfo> Services::fetch_plays() {
   std::vector<GoalInfo> plays;
+  if (provider_ == DataProvider::None) return plays;
   std::string body, err;
   if (provider_ == DataProvider::GoalApi) {
     if (gfix_.empty() || !goal_get("/fixtures/" + gfix_ + "/events", "ev_" + gfix_, 0, body, err)) return plays;
@@ -464,7 +472,7 @@ void Services::goal_summary(bool fresh) {
 // Lineups are posted 20 to 40 minutes before kick-off: polled until they
 // appear, then cached for good.
 void Services::fetch_summary(bool fresh) {
-  if (!m_.event_id) return;
+  if (!m_.event_id || provider_ == DataProvider::None) return;
   if (provider_ == DataProvider::GoalApi) {
     goal_summary(fresh);
     return;
@@ -968,6 +976,18 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
         glyphs_[s].learn(m_.team[s].score, pat[s]);
   if (!both) return true;
   if (!vote_.add(r) || m_.source == MatchSource::Manual || m_.source == MatchSource::Scorebug) return true;
+  if (provider_ == DataProvider::None) {
+    // Highlights: the scorebug's codes are the teams; no ids, lineup or colours.
+    const char* codes[2] = {vote_.home(), vote_.away()};
+    for (int s = 0; s < 2; ++s) {
+      std::snprintf(m_.team[s].code, sizeof(m_.team[s].code), "%s", codes[s]);
+      std::snprintf(m_.team[s].name, sizeof(m_.team[s].name), "%s", codes[s]);
+    }
+    m_.teams_ok = 1;
+    m_.source = MatchSource::Scorebug;
+    status(std::string("highlights: ") + codes[0] + " v " + codes[1] + " from the scorebug");
+    return true;
+  }
   // Codes to provider ids in the league set; failing that, the other
   // leagues (a cup tie shows on a league scorebug as often as not).
   const char* codes[2] = {vote_.home(), vote_.away()};

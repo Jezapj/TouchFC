@@ -45,6 +45,7 @@
 #include "touchfc/triple_buffer.hpp"
 #include "touchfc/types.hpp"
 #include "touchfc/wake.hpp"
+#include "touchfc/win_prob.hpp"
 #include "touchfc/yolo.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -1830,9 +1831,9 @@ TEST_CASE("team ratings: level at the start, xG favours the shooting side") {
   // The overlay's scale: a final ball into the six-yard box against one
   // defender, a contested shot from the edge of the box, a crowded long shot.
   const float kp = key_pass_xg(48.5f, 1.f, 52.5f, 1.f);
-  REQUIRE(kp > 0.6f);
-  REQUIRE(kp < 0.8f);
-  REQUIRE(kp < shot_xg(48.5f, 1.f, 52.5f, 1.f));  // a shot from there is worth a little more
+  REQUIRE(kp > 0.45f);
+  REQUIRE(kp < 0.6f);
+  REQUIRE(kp < 0.8f * shot_xg(48.5f, 1.f, 52.5f, 1.f));  // a shot from there is worth a quarter more
   const float edge = shot_xg(36.f, 0.f, 52.5f, 1.5f);
   REQUIRE(edge > 0.2f);
   REQUIRE(edge < 0.4f);
@@ -1841,7 +1842,8 @@ TEST_CASE("team ratings: level at the start, xG favours the shooting side") {
   REQUIRE(far < 0.1f);
   REQUIRE(shot_xg(52.4f, 0.f, 52.5f) <= kXgMax);
   REQUIRE(shot_xg(52.4f, 0.f, 52.5f) > 0.95f);
-  REQUIRE(key_pass_xg(52.4f, 0.f, 52.5f) > 0.95f);                     // the same top
+  REQUIRE(key_pass_xg(52.4f, 0.f, 52.5f) > 0.7f);                      // about 3/4 of a shot at the top
+  REQUIRE(key_pass_xg(52.4f, 0.f, 52.5f) < 0.8f);
   REQUIRE(shot_xg(46.f, 18.f, 52.5f) < shot_xg(34.5f, 0.f, 52.5f));    // a tight angle costs
   // Pressure: a marker at 1 m, one 10 m away in the shooting lane, the keeper, one far off.
   REQUIRE(xg_pressure(41.f, 0.f, false, 40.f, 0.f, 52.5f) == 1.f);
@@ -3342,4 +3344,79 @@ TEST_CASE("goal api: full-time team statistics") {
   REQUIRE(m.team[0].post.passes_ok == 451);
   REQUIRE(m.team[1].post.passes_ok == -1);  // empty: not recorded
   REQUIRE(m.team[0].post.shots == 14);
+}
+
+TEST_CASE("win probability: odds fit and live update") {
+  using namespace touchfc;
+  REQUIRE(std::fabs(moneyline_prob(100.f) - 0.5f) < 1e-6f);
+  REQUIRE(std::fabs(moneyline_prob(-200.f) - 2.f / 3.f) < 1e-6f);
+  REQUIRE(std::fabs(moneyline_prob(300.f) - 0.25f) < 1e-6f);
+  // Fit goal means to 1X2 odds and get the odds back.
+  const float p[3] = {0.5f, 0.26f, 0.24f};
+  float lh, la;
+  fit_goal_means(p, lh, la);
+  REQUIRE(lh > la);
+  const Outcome o = poisson_outcome(lh, la);
+  REQUIRE(std::fabs(o.home - p[0]) < 0.01f);
+  REQUIRE(std::fabs(o.draw - p[1]) < 0.01f);
+  REQUIRE(std::fabs(o.away - p[2]) < 0.01f);
+  // Kick-off is the pre-match line; a lead late on is close to a win.
+  WinInput in;
+  in.pre_h = lh;
+  in.pre_a = la;
+  REQUIRE(std::fabs(live_outcome(in).home - p[0]) < 0.01f);
+  in.minute = 85.f;
+  in.goals_a = 1;
+  const Outcome late = live_outcome(in);
+  REQUIRE(late.away > 0.8f);
+  REQUIRE(std::fabs(late.home + late.draw + late.away - 1.f) < 1e-4f);
+  // Full time: settled.
+  in.minute = 200.f;
+  REQUIRE(live_outcome(in).away > 0.999f);
+  // Level at half time: a red card for the home side helps the away side.
+  in.minute = 45.f;
+  in.goals_a = 0;
+  const Outcome level = live_outcome(in);
+  in.reds_h = 1;
+  REQUIRE(live_outcome(in).away > level.away);
+  // The side making more chances gains.
+  in.reds_h = 0;
+  in.seen_min = 40.f;
+  in.xg_h = 0.2f;
+  in.xg_a = 1.8f;
+  REQUIRE(live_outcome(in).away > level.away);
+}
+
+TEST_CASE("espn summary: odds and league table") {
+  using namespace touchfc;
+  const std::string body = R"({
+    "odds": [{"provider": {"name": "DraftKings"}, "homeTeamOdds": {"moneyLine": 125},
+              "awayTeamOdds": {"moneyLine": 205}, "drawOdds": {"moneyLine": 270.0}}],
+    "standings": {"header": "English Premier League Standings", "groups": [{"standings": {"entries": [
+      {"team": "Manchester City", "id": "382", "stats": [{"name": "rank", "value": 1.0}, {"name": "points", "value": 21.0},
+        {"name": "gamesPlayed", "value": 8.0}, {"name": "wins", "value": 7.0}, {"name": "ties", "value": 0.0},
+        {"name": "losses", "value": 1.0}, {"name": "pointDifferential", "value": 11.0}]},
+      {"team": "Chelsea", "id": "363", "stats": [{"name": "rank", "value": 2.0}, {"name": "points", "value": 18.0},
+        {"name": "pointDifferential", "value": -2.0}]}]}}]}
+  })";
+  MatchInfo m;
+  m.team[0].provider_id = 363;
+  REQUIRE(espn::parse_summary(body, m));
+  REQUIRE(m.odds_ok == 1);
+  REQUIRE(std::strcmp(m.odds_by, "DraftKings") == 0);
+  REQUIRE(std::fabs(m.odds_p[0] + m.odds_p[1] + m.odds_p[2] - 1.f) < 1e-5f);
+  REQUIRE(m.odds_p[0] > m.odds_p[2]);
+  REQUIRE(m.table_n == 2);
+  REQUIRE(std::strcmp(m.table_name, "English Premier League") == 0);
+  REQUIRE(m.table[0].id == 382);
+  REQUIRE(m.table[0].pts == 21);
+  REQUIRE(m.table[0].w == 7);
+  REQUIRE(m.table[0].gd == 11);
+  REQUIRE(m.table[1].gd == -2);
+  // Kept: a later (in-play) price does not replace the pre-match one.
+  const float before = m.odds_p[0];
+  std::string later = body;
+  later.replace(later.find("125"), 3, "-500");
+  REQUIRE(espn::parse_summary(later, m));
+  REQUIRE(m.odds_p[0] == before);
 }

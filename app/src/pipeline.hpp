@@ -132,7 +132,7 @@ class Pipeline {
   void drain_ring(BlockingSpsc<std::uint32_t, kDepth>& ring);
   void assign_teams(FrameSlot& slot, const Config& cfg);
   void update_possession(FrameSlot& slot);
-  void request_clip(float t_s, const Event* e, std::uint8_t kind) noexcept;
+  void request_clip(float t_s, const Event* e, std::uint8_t kind, float xg = 0.f) noexcept;
 
   FramePool& pool_;
   FrameSource* source_ = nullptr;

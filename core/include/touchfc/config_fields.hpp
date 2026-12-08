@@ -139,6 +139,7 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(mini_replay, Overlay, "mini replay", 0, 1, "Show mini replays of key moments."),
     TOUCHFC_CFG(replay_budget_pct, Overlay, "mini replay budget % (0 off)", 0, 100, "Mini replays pause when this % of frames are late or dropped. 0: never pause."),
     TOUCHFC_CFG(replay_fps, Overlay, "mini replay frames a second", 10, 50, "Frames kept per second for mini replays. More is smoother; each frame costs a thumbnail on the present thread. Capped by the source rate."),
+    TOUCHFC_CFG(replay_kp_min_xg, Overlay, "key pass replay min xG", 0.f, 1.f, "A key pass gets a mini replay (and a replay log entry) only at this xG or more. Shots always do."),
     TOUCHFC_CFG(replay_log_n, Overlay, "replay log size (0 off)", 0, 20, "Key moments kept in the replay log. 0 turns the log off."),
     TOUCHFC_CFG(popup_s, Overlay, "pop-up seconds", 1.f, 10.f, "How long shot, key pass and turnover pop-ups stay up."),
     TOUCHFC_CFG(goal_banner_s, Overlay, "goal banner seconds", 10.f, 180.f, "How long the scorer banner stays up after a goal."),
