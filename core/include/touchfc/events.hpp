@@ -44,6 +44,11 @@ struct EventParams {
   float min_shot_xg = 0.01f;  // a "shot" worth less is not one (a clearance, a cross from the byline)
   float key_pass_window_s = 5.f;
   float key_pass_cooldown_s = 1.5f;  // one key pass per team in this long (a run of passes in the box is one)
+  // 0..1: an opponent winning the ball with a team-mate of the passer within
+  // kLenientGroundM (ground ball) or kLenientFlightM (cut out in flight) times
+  // this is a contested reception: the pass counts as completed. 0 off.
+  float pass_leniency = 0.7f;
+  float pass_cooldown_s = 0.f;  // a pass ending this soon after the last one counted is dropped (0 off)
   int attack_dir = 1;  // team 1 attacks +x when 1; team 2 the other way
   // TFC rating (spec 11.5)
   float rating_pass_k = 3.f;
@@ -178,6 +183,7 @@ struct EventFrame {
   std::uint8_t team = 0;      // holder's team (1 or 2)
   float opp_dist_m = 99.f;    // nearest opponent to the holder
   float nearest_m = 99.f;     // nearest player of either team to the ball
+  float team_ball_m[2] = {99.f, 99.f};  // nearest player of team 1, team 2 to the ball
   float pressure = 0.f;       // sum of xg_pressure over the holder's opponents
   float poss_dist_m = 1.5f;
 };
@@ -395,8 +401,12 @@ class EventDetector {
         if (shot) {
           n += shot;
         } else {
+          const bool in_flight = speed > p.ball_flight_min_mps;
+          // Contested: a team-mate was at the ball too. Benefit of the doubt.
+          const bool contested = !same && contested_recv(f, in_flight, p);
           if (moved() >= p.pass_min_dist_m)
-            n += emit_pass(f.t_s, same, f.holder, f.team, !same && speed > p.ball_flight_min_mps, out + n, p);
+            n += emit_pass(f.t_s, same || contested, contested ? 0 : f.holder, f.team,
+                           !same && !contested && in_flight, out + n, p);
           if (!same && (f.team == 1 || f.team == 2)) {
             key_open_xg_[2 - f.team] = 0.f;  // the move ended with no shot
             ++stats_.recoveries[f.team - 1];
@@ -420,6 +430,15 @@ class EventDetector {
 
  private:
   float moved() const noexcept { return std::hypot(cur_x_ - rel_x_, cur_y_ - rel_y_); }
+  // An opponent took the ball with a team-mate of the passer this close to
+  // it: too close to call, so not a lost pass. Stricter for a ball cut out
+  // in flight, which is more often a real interception.
+  bool contested_recv(const EventFrame& f, bool in_flight, const EventParams& p) const noexcept {
+    if (rel_team_ != 1 && rel_team_ != 2) return false;
+    const float l = std::fmin(1.f, std::fmax(0.f, p.pass_leniency));
+    if (l <= 0.f) return false;
+    return f.team_ball_m[rel_team_ - 1] <= l * (in_flight ? kLenientFlightM : kLenientGroundM);
+  }
   int dir_of(std::uint8_t team, const EventParams& p) const noexcept { return team == 2 ? -p.attack_dir : p.attack_dir; }
   // The goal at gx is the one the releasing team attacks. Only that goal can
   // take a shot: toward the other one it is a back-pass, never the other
@@ -482,6 +501,9 @@ class EventDetector {
                 const EventParams& p) noexcept {
     const int team_i = rel_team_ - 1;
     if (team_i < 0 || team_i > 1) return 0;
+    // A burst of passes (a flickering ball or holder): one counts per cooldown.
+    if (p.pass_cooldown_s > 0.f && t - last_pass_t_ < p.pass_cooldown_s) return 0;
+    last_pass_t_ = t;
     const int dir = dir_of(rel_team_, p);
     ++stats_.passes[team_i];
     TrackStats* ts = slot(rel_track_, rel_team_);
@@ -667,6 +689,8 @@ class EventDetector {
   static constexpr float kHoldMissS = 0.4f;
   static constexpr float kMouthMarginM = 2.5f;
   static constexpr float kBallMaxMps = 60.f;
+  static constexpr float kLenientGroundM = 5.f;  // at leniency 1
+  static constexpr float kLenientFlightM = 2.5f;
   struct Touch {
     float x = 0.f, y = 0.f, press = 0.f, t = -1e9f;
     std::uint16_t track = 0;
@@ -693,6 +717,7 @@ class EventDetector {
   float rel_x_ = 0.f, rel_y_ = 0.f, rel_t_ = 0.f, rel_opp_ = 99.f;
   float cur_x_ = 0.f, cur_y_ = 0.f;
   float last_ok_t_ = -1e9f;
+  float last_pass_t_ = -1e9f;  // end of the last pass counted
   float key_t_[2] = {-1e9f, -1e9f};  // each team's last key pass counted
   float key_open_xg_[2]{};           // key pass xG of the move in progress, until a shot or the move ends
   std::uint8_t last_ok_team_ = 0;

@@ -15,21 +15,22 @@ namespace touchfc {
 enum class FitReject : std::uint8_t {
   None = 0,
   Rms,      // error above max_rms_m
-  Inliers,  // fewer than 4 inliers, or RANSAC failed
+  Inliers,  // too few inliers, or RANSAC failed
   Spread,   // inliers all in one image quadrant
   Orient,   // image right is not +x or image up is not the far side (mirrored ids)
   Horizon,  // horizon below the top of the players
   Bottom,   // image bottom centre maps more than 10 m off the pitch
   Jump,     // far from the prediction; held for one more fit
   Lines,    // too few projected markings sit on painted lines
+  Few,      // fewer than 4 keypoints: no fit tried
 };
 
-inline constexpr int kFitRejectCount = 9;
+inline constexpr int kFitRejectCount = 10;
 
 inline const char* fit_reject_name(FitReject r) noexcept {
   static constexpr const char* kNames[] = {"ok", "error", "inliers", "spread",
                                            "orientation", "horizon", "bottom", "jump (held)",
-                                           "lines"};
+                                           "lines", "few keypoints"};
   return kNames[static_cast<int>(r)];
 }
 
@@ -63,10 +64,12 @@ class PitchCalib {
   }
 
   // head_y: image y of the top 10% of player boxes, < 0 when unknown.
+  // min_inliers below 4: a fit pinned by the camera position, which 2 or 3
+  // points fix, so the one-quadrant check is skipped too.
   FitReject offer(const Homography& fit, const float* sx, const float* sy, const float* dx,
                   const float* dy, int n, float img_w, float img_h, float head_y,
-                  const PitchCalibParams& p) noexcept {
-    const FitReject r = check(fit, sx, sy, dx, dy, n, img_w, img_h, head_y, p);
+                  const PitchCalibParams& p, int min_inliers = 4) noexcept {
+    const FitReject r = check(fit, sx, sy, dx, dy, n, img_w, img_h, head_y, p, min_inliers);
     if (r != FitReject::None) return r;
     const float rx[4] = {0.15f * img_w, 0.85f * img_w, 0.15f * img_w, 0.85f * img_w};
     const float ry[4] = {0.55f * img_h, 0.55f * img_h, 0.92f * img_h, 0.92f * img_h};
@@ -95,6 +98,20 @@ class PitchCalib {
     const float ry[4] = {0.55f * img_h, 0.55f * img_h, 0.92f * img_h, 0.92f * img_h};
     blend(fit, rx, ry, p);
     return FitReject::None;
+  }
+
+  // A held jump the picture backs: after a cut, camera motion can carry the
+  // old fit into the new shot, where it no longer sits on the painted lines
+  // and the checked new fit does. Taken at once, no second fit.
+  void take(const Homography& fit) noexcept {
+    if (!manual_) accept(fit);
+  }
+
+  // A cut camera motion missed: the fit belongs to the last shot.
+  void drop() noexcept {
+    if (manual_) return;
+    valid_ = false;
+    pending_ = false;
   }
 
   // Manual calibration: no holdover cap, still moved by camera motion.
@@ -168,7 +185,7 @@ class PitchCalib {
 
   FitReject check(const Homography& fit, const float* sx, const float* sy, const float* dx,
                   const float* dy, int n, float img_w, float img_h, float head_y,
-                  const PitchCalibParams& p) const noexcept {
+                  const PitchCalibParams& p, int min_inliers) const noexcept {
     if (!fit.valid) return FitReject::Inliers;
     if (fit.rms_m > p.max_rms_m) return FitReject::Rms;
     int inl = 0;
@@ -180,8 +197,8 @@ class PitchCalib {
       ++inl;
       quads |= static_cast<std::uint8_t>(1u << ((sx[i] >= 0.5f * img_w ? 1 : 0) + (sy[i] >= 0.5f * img_h ? 2 : 0)));
     }
-    if (inl < 4) return FitReject::Inliers;
-    if ((quads & (quads - 1)) == 0) return FitReject::Spread;
+    if (inl < min_inliers) return FitReject::Inliers;
+    if (min_inliers >= 4 && (quads & (quads - 1)) == 0) return FitReject::Spread;
     return check_pose(fit, img_w, img_h, head_y);
   }
 

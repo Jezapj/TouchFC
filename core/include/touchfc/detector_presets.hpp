@@ -69,4 +69,36 @@ inline std::vector<DetectorPreset> parse_detector_presets(const std::string& tex
   return out;
 }
 
+// One pitch keypoint model the user can pick. The head (YOLO-pose or RF-DETR)
+// and its input handling are read from the ONNX outputs.
+struct PitchPreset {
+  std::string name;
+  std::string file;
+  std::string note;
+};
+
+// {"pitch_models": [{"name", "file", "note"}]} in the same file. Bad entries
+// are skipped.
+inline std::vector<PitchPreset> parse_pitch_presets(const std::string& text) {
+  std::vector<PitchPreset> out;
+  const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return out;
+  const auto list = j.find("pitch_models");
+  if (list == j.end() || !list->is_array()) return out;
+  for (const auto& e : *list) {
+    if (!e.is_object() || !e.contains("name") || !e.contains("file")) continue;
+    if (!e["name"].is_string() || !e["file"].is_string()) continue;
+    PitchPreset p;
+    try {
+      p.name = e["name"].get<std::string>();
+      p.file = e["file"].get<std::string>();
+      p.note = e.value("note", std::string());
+    } catch (const nlohmann::json::exception&) {
+      continue;
+    }
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
 }  // namespace touchfc

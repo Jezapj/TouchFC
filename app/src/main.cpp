@@ -16,7 +16,7 @@ void print_usage() {
       "  --overlay    the app: pick a window, stats over it (default)\n"
       "  --model      detector ONNX (YOLOv8 or DETR family); without it or --detector a stub paints boxes\n"
       "  --detector   a preset name from config/detectors.json (overlay mode remembers the last pick)\n"
-      "  --keypoints  pitch-keypoint ONNX; overlay mode finds third_party/models/football-pitch-detection.onnx\n"
+      "  --keypoints  pitch-keypoint ONNX; overrides the start screen's Pitch model pick (pitch_models in config/detectors.json)\n"
       "  --seconds    exit after N seconds (useful for a smoke run)\n"
       "  --pin        pin pipeline threads to one L3 cache\n"
       "  --recordable  overlay and menu show in screen recordings (hidden by default)\n"

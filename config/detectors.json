@@ -63,5 +63,22 @@
       "norm": "unit",
       "note": "COCO person + sports ball. Ultralytics AGPL-3.0: testing only, not for a paid build"
     }
+  ],
+  "pitch_models": [
+    {
+      "name": "TouchFC pitch v3 (RF-DETR keypoint)",
+      "file": "third_party/models/rfdetr_kp_pitch_v3.onnx",
+      "note": "Own model: RF-DETR Keypoint Preview (Apache 2.0) on ifap football_field_detection (CC BY 4.0) plus zoom/rotate copies and pair-aware flips, 576 px, trained with scripts/train_pitch.py. Slider: keypoint confidence (RF-DETR)"
+    },
+    {
+      "name": "roboflow/sports YOLOv8-pose",
+      "file": "third_party/models/football-pitch-detection.onnx",
+      "note": "The original pitch model. Ultralytics AGPL-3.0: testing only, not for a paid build"
+    },
+    {
+      "name": "TouchFC pitch v2 (RF-DETR keypoint)",
+      "file": "third_party/models/rfdetr_kp_pitch_v2.onnx",
+      "note": "Own model: RF-DETR Keypoint Preview (Apache 2.0) on ifap football_field_detection (CC BY 4.0), 576 px. Slider: keypoint confidence (RF-DETR)"
+    }
   ]
 }

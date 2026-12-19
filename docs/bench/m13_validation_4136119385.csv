@@ -1,0 +1,9 @@
+team,metric,vision,provider
+BAR,passes,1066,538
+BAR,pass_pct,53.1,88.5
+BAR,possession_pct,57.1,59.0
+BAR,shots,15,16
+MCI,passes,978,371
+MCI,pass_pct,48.4,84.6
+MCI,possession_pct,42.9,41.0
+MCI,shots,15,7

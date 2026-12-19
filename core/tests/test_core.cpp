@@ -18,6 +18,7 @@
 #include "touchfc/gmc.hpp"
 #include "touchfc/hdr_sink.hpp"
 #include "touchfc/homography.hpp"
+#include "touchfc/camera_prior.hpp"
 #include "touchfc/image_gmc.hpp"
 #include "touchfc/pitch_calib.hpp"
 #include "touchfc/kalman.hpp"
@@ -806,6 +807,201 @@ TEST_CASE("pitch pose decode keeps the visible keypoints") {
   REQUIRE(std::abs(found[0].y - 50.f) < 0.01f);
 }
 
+TEST_CASE("pitch presets read the pitch_models list and skip bad entries") {
+  const std::string text = R"({"detectors": [{"name": "d", "file": "d.onnx"}],
+    "pitch_models": [{"name": "a", "file": "a.onnx", "note": "n"}, {"name": 3, "file": "b.onnx"}, {"file": "c.onnx"}]})";
+  const auto p = parse_pitch_presets(text);
+  REQUIRE(p.size() == 1);
+  REQUIRE(p[0].name == "a");
+  REQUIRE(p[0].file == "a.onnx");
+  REQUIRE(p[0].note == "n");
+  REQUIRE(parse_pitch_presets(R"({"detectors": []})").empty());
+  REQUIRE(parse_detector_presets(text).size() == 1);
+}
+
+TEST_CASE("rfdetr pitch decode takes the best query, stretches back and remaps ids") {
+  // 2 queries, classes {superclass, pitch}, 32 slots per class, 8 values each.
+  constexpr std::uint32_t Q = 2, C = 2, K = 32, D = 8;
+  float logits[Q * C] = {5.f, -3.f, 9.f, 2.f};  // query 1 wins on class 1 despite class 0's 9
+  static float kps[Q * C * K * D]{};
+  for (float& v : kps) v = -10.f;  // not findable
+  auto slot = [&](std::uint32_t q, std::uint32_t c, std::uint32_t k) { return kps + ((q * C + c) * K + k) * D; };
+  float* a = slot(1, 1, 13);  // ifap slot 13 = centre circle L (landmark 30)
+  a[0] = 0.25f;
+  a[1] = 0.5f;
+  a[2] = 2.f;
+  float* b = slot(1, 1, 0);  // findable but off-frame: dropped
+  b[0] = 1.2f;
+  b[1] = 0.5f;
+  b[2] = 2.f;
+  float* c = slot(1, 1, 5);  // below keypoint_conf (sigmoid(-1) = 0.27)
+  c[0] = 0.5f;
+  c[1] = 0.5f;
+  c[2] = -1.f;
+  slot(0, 1, 7)[2] = 3.f;  // findable on the losing query
+  const LetterboxParams lb = make_stretch(1920, 1080, 576);
+  PitchKeypoint found[32];
+  const std::uint32_t n = decode_pitch_rfdetr(logits, kps, Q, C, C, K, D, 0.25f, 0.4f, lb, kIfapToLandmark, found, 32);
+  REQUIRE(n == 1);
+  REQUIRE(found[0].id == 30);
+  REQUIRE(std::abs(found[0].x - 480.f) < 0.05f);
+  REQUIRE(std::abs(found[0].y - 540.f) < 0.05f);
+  float low[Q * C] = {-9.f, -9.f, -9.f, -9.f};  // no pitch
+  REQUIRE(decode_pitch_rfdetr(low, kps, Q, C, C, K, D, 0.25f, 0.4f, lb, kIfapToLandmark, found, 32) == 0);
+  // rfdetr-trained export: a spare third logit column, never a keypoint class.
+  float wide[Q * 3] = {5.f, -3.f, 20.f, 9.f, 2.f, 20.f};
+  REQUIRE(decode_pitch_rfdetr(wide, kps, Q, C, 3, K, D, 0.25f, 0.4f, lb, kIfapToLandmark, found, 32) == 1);
+  REQUIRE(found[0].id == 30);
+}
+
+TEST_CASE("ransac fits 5 landmarks only when asked to take fewer than 6") {
+  // A known pitch -> image map; 5 box landmarks seen through it.
+  const float Xs[5] = {-36.f, -36.f, -52.5f, -52.5f, -41.5f};
+  const float Ys[5] = {20.16f, -20.16f, 20.16f, -20.16f, 0.f};
+  float sx[5], sy[5];
+  for (int i = 0; i < 5; ++i) {
+    const float w = 0.0004f * Xs[i] + 1.f;
+    sx[i] = (12.f * Xs[i] + 3.f * Ys[i] + 960.f) / w;
+    sy[i] = (-1.f * Xs[i] - 9.f * Ys[i] + 540.f) / w;
+  }
+  Homography h;
+  REQUIRE_FALSE(fit_homography_ransac(sx, sy, Xs, Ys, 5, 2.f, h));
+  REQUIRE(fit_homography_ransac(sx, sy, Xs, Ys, 5, 2.f, h, 4));
+  float X, Y;
+  REQUIRE(apply_homography(h, sx[4], sy[4], X, Y));
+  REQUIRE(std::abs(X + 41.5f) < 0.05f);
+  REQUIRE(std::abs(Y) < 0.05f);
+}
+
+namespace {
+// Main camera behind the near touchline, looking at (tx, ty) on the pitch.
+CameraPose look_at(double cx, double cy, double cz, double tx, double ty, double f) {
+  CameraPose p;
+  p.C[0] = cx, p.C[1] = cy, p.C[2] = cz;
+  double z[3] = {tx - cx, ty - cy, -cz};
+  const double lz = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+  for (double& v : z) v /= lz;
+  const double up[3] = {0, 0, 1};
+  double x[3] = {z[1] * up[2] - z[2] * up[1], z[2] * up[0] - z[0] * up[2], z[0] * up[1] - z[1] * up[0]};
+  const double lx = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+  for (double& v : x) v /= lx;
+  const double y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
+  for (int c = 0; c < 3; ++c) p.R[0 * 3 + c] = x[c], p.R[1 * 3 + c] = y[c], p.R[2 * 3 + c] = z[c];
+  p.f = f;
+  return p;
+}
+
+// Image point of a pitch point through an image -> pitch map.
+bool to_image(const Homography& h, float X, float Y, float& x, float& y) {
+  float inv[9];
+  if (!invert3(h.h, inv)) return false;
+  Homography g;
+  for (int i = 0; i < 9; ++i) g.h[i] = inv[i];
+  return apply_homography(g, X, Y, x, y);
+}
+}  // namespace
+
+TEST_CASE("a camera pose survives homography and decomposition") {
+  const CameraPose truth = look_at(-2.0, -75.0, 22.0, 0.0, 0.0, 1800.0);
+  Homography h;
+  REQUIRE(camera_homography(truth, 1920.f, 1080.f, h));
+  float X, Y;
+  REQUIRE(apply_homography(h, 960.f, 540.f, X, Y));
+  REQUIRE(std::abs(X) < 0.01f);
+  REQUIRE(std::abs(Y) < 0.01f);
+  CameraPose back;
+  REQUIRE(decompose_camera(h, 1920.f, 1080.f, back));
+  REQUIRE(std::abs(back.f - 1800.0) < 1.0);
+  REQUIRE(std::abs(back.C[0] + 2.0) < 0.05);
+  REQUIRE(std::abs(back.C[1] + 75.0) < 0.05);
+  REQUIRE(std::abs(back.C[2] - 22.0) < 0.05);
+  REQUIRE(std::abs(back.roll_deg) < 0.1);
+}
+
+TEST_CASE("a camera is read back from a slightly wrong fit") {
+  const CameraPose truth = look_at(3.0, -70.0, 20.0, -10.0, 5.0, 2200.0);
+  Homography h;
+  REQUIRE(camera_homography(truth, 1920.f, 1080.f, h));
+  // 12 landmarks seen with a few pixels of error, refitted freely.
+  const float X[12] = {-36, -36, -52.5f, -52.5f, -41.5f, 0, 0, 0, -47, -47, -9.15f, 9.15f};
+  const float Y[12] = {20.16f, -20.16f, 34, 9.16f, 0, 34, 9.15f, -9.15f, 9.16f, -9.16f, 0, 0};
+  const float jx[12] = {2, -3, 1, 0, -2, 3, -1, 2, -3, 1, 2, -2}, jy[12] = {-1, 2, -3, 2, 1, -2, 3, 0, 1, -3, 2, -1};
+  float sx[12], sy[12];
+  for (int i = 0; i < 12; ++i) {
+    REQUIRE(to_image(h, X[i], Y[i], sx[i], sy[i]));
+    sx[i] += jx[i], sy[i] += jy[i];
+  }
+  Homography noisy;
+  REQUIRE(fit_homography(sx, sy, X, Y, 12, noisy));
+  CameraPose back;
+  REQUIRE(decompose_camera(noisy, 1920.f, 1080.f, back));
+  const double d = std::hypot(back.C[0] - 3.0, back.C[1] + 70.0, back.C[2] - 20.0);
+  REQUIRE(d < 2.0);
+}
+
+TEST_CASE("a known camera centre fits a tight goal view from 2 or 3 keypoints") {
+  const double C[3] = {-2.0, -75.0, 22.0};
+  const CameraPose view = look_at(C[0], C[1], C[2], -44.0, 6.0, 7000.0);  // zoomed on the left goal area
+  Homography truth;
+  REQUIRE(camera_homography(view, 1920.f, 1080.f, truth));
+  // Goal-area corners and the penalty spot; the last id is wrong (the other end).
+  const float dx[4] = {-47.f, -47.f, -41.5f, 41.5f};
+  const float dy[4] = {9.16f, -9.16f, 0.f, 0.f};
+  float sx[4], sy[4];
+  for (int i = 0; i < 3; ++i) REQUIRE(to_image(truth, dx[i], dy[i], sx[i], sy[i]));
+  sx[3] = sx[2] + 300.f, sy[3] = sy[2] - 120.f;
+  for (const int n : {2, 3, 4}) {
+    Homography h;
+    int inl = 0;
+    REQUIRE(fit_camera(C, 0.0, 3.f, 1920.f, 1080.f, sx, sy, dx, dy, n, 2.f, h, inl));
+    REQUIRE(inl == (n == 4 ? 3 : n));
+    float X, Y;
+    REQUIRE(apply_homography(h, 400.f, 900.f, X, Y));
+    float tX, tY;
+    REQUIRE(apply_homography(truth, 400.f, 900.f, tX, tY));
+    REQUIRE(std::hypot(X - tX, Y - tY) < 0.05f);
+  }
+  // A camera somewhere else does not fit these 3 points.
+  const double off[3] = {-2.0, -55.0, 12.0};
+  Homography h;
+  int inl = 0;
+  fit_camera(off, 0.0, 3.f, 1920.f, 1080.f, sx, sy, dx, dy, 3, 0.3f, h, inl);
+  REQUIRE(inl < 3);
+}
+
+TEST_CASE("camera prior is the median of its samples") {
+  CameraPrior prior;
+  REQUIRE_FALSE(prior.ready());
+  CameraPose p;
+  for (const double y : {-75.0, -74.0, -200.0, -76.0}) {
+    p.C[0] = 0.0, p.C[1] = y, p.C[2] = 20.0;
+    prior.add(p);
+  }
+  REQUIRE(prior.ready());
+  double C[3], roll;
+  prior.get(C, roll);
+  REQUIRE(C[1] >= -76.0);
+  REQUIRE(C[1] <= -74.0);
+}
+
+TEST_CASE("every fit outcome has a name") {
+  for (int i = 0; i < kFitRejectCount; ++i) REQUIRE(fit_reject_name(static_cast<FitReject>(i))[0] != 0);
+  REQUIRE(std::strcmp(fit_reject_name(FitReject::Few), "few keypoints") == 0);
+}
+
+TEST_CASE("ifap keypoint order is a permutation of the landmarks") {
+  bool seen[kPitchLandmarks]{};
+  for (const std::uint8_t id : kIfapToLandmark) {
+    REQUIRE(id < kPitchLandmarks);
+    REQUIRE_FALSE(seen[id]);
+    seen[id] = true;
+  }
+  float X, Y;
+  pitch_landmark_m(kIfapToLandmark[18], X, Y);  // centre circle R
+  REQUIRE(X > 9.f);
+  REQUIRE(Y == 0.f);
+}
+
 TEST_CASE("tti row matches the scalar intercept time") {
   const float tx[8] = {-40, -20, -5, 0, 8, 15, 30, 48};
   const float ty[8] = {0, 4, -10, 20, -20, 6, 12, -8};
@@ -1151,6 +1347,42 @@ TEST_CASE("pitch calib validates, holds jumps and smooths fits") {
   REQUIRE(c.valid());
   c.predict(I, false, p);
   REQUIRE_FALSE(c.valid());
+}
+
+TEST_CASE("pitch calib takes a jump the picture backs and drops a fit at a missed cut") {
+  float sx[32], sy[32], dx[32], dy[32];
+  const int n = visible_landmarks(kP, sx, sy, dx, dy);
+  Homography fit, far_fit;
+  REQUIRE(fit_homography(sx, sy, dx, dy, n, fit));
+  float sdx[32];
+  for (int i = 0; i < n; ++i) sdx[i] = dx[i] + 6.f;
+  REQUIRE(fit_homography(sx, sy, sdx, dy, n, far_fit));
+  PitchCalibParams p;
+  PitchCalib c;
+  REQUIRE(c.offer(fit, sx, sy, dx, dy, n, 1920, 1080, 200.f, p) == FitReject::None);
+  REQUIRE(c.offer(far_fit, sx, sy, sdx, dy, n, 1920, 1080, 200.f, p) == FitReject::Jump);
+  c.take(far_fit);
+  float X0, Y0, Xf, Yf;
+  apply_homography(c.current(), 960.f, 800.f, X0, Y0);
+  apply_homography(far_fit, 960.f, 800.f, Xf, Yf);
+  REQUIRE(std::abs(X0 - Xf) < 0.01f);
+  REQUIRE(c.age() == 0);
+  // The held fit is gone: the next far fit is held again, not matched to it.
+  REQUIRE(c.offer(fit, sx, sy, dx, dy, n, 1920, 1080, 200.f, p) == FitReject::Jump);
+
+  c.drop();
+  REQUIRE_FALSE(c.valid());
+  // No fit to jump from: the next one is taken at once.
+  REQUIRE(c.offer(fit, sx, sy, dx, dy, n, 1920, 1080, 200.f, p) == FitReject::None);
+  // Manual calibration ignores both.
+  c.set_manual(fit);
+  c.drop();
+  c.take(far_fit);
+  REQUIRE(c.valid());
+  REQUIRE(c.manual());
+  apply_homography(c.current(), 960.f, 800.f, X0, Y0);
+  apply_homography(fit, 960.f, 800.f, Xf, Yf);
+  REQUIRE(std::abs(X0 - Xf) < 0.01f);
 }
 
 namespace {
@@ -1529,6 +1761,7 @@ struct Sim {
   Event log[64];
   int n = 0;
   float t = 0.f;
+  float team_m[2] = {99.f, 99.f};  // each team's nearest player to the ball
   void frame(float bx, float by, std::uint16_t holder, std::uint8_t team, float nearest = 0.5f) {
     EventFrame f;
     f.t_s = t;
@@ -1538,6 +1771,8 @@ struct Sim {
     f.holder = holder;
     f.team = team;
     f.nearest_m = holder ? 0.5f : nearest;
+    f.team_ball_m[0] = team_m[0];
+    f.team_ball_m[1] = team_m[1];
     n += d.step(f, 0.04f, log + n, p);
     t += 0.04f;
   }
@@ -1552,6 +1787,63 @@ struct Sim {
   }
 };
 }  // namespace
+
+TEST_CASE("events: pass completion leniency on contested receptions") {
+  // Team A's #7 plays it 15 m; team B's #21 ends up on it with A's mate m away.
+  auto play = [](float leniency, float v, float mate) {
+    Sim s;
+    s.p.pass_leniency = leniency;
+    for (int k = 0; k < 10; ++k) s.frame(0.f, 0.f, 7, 1);
+    s.fly(0.f, 0.f, 15.f, 0.f, v);
+    s.team_m[0] = mate;
+    for (int k = 0; k < 5; ++k) s.frame(15.f, 0.f, 21, 2);
+    return s;
+  };
+  // Ground ball, team-mate 3 m off: contested, completed by default.
+  Sim a = play(0.7f, 5.f, 3.f);
+  REQUIRE(a.n == 1);
+  REQUIRE(a.log[0].result == EventResult::Success);
+  REQUIRE(a.d.team_stats().passes_ok[0] == 1);
+  REQUIRE(a.d.team_stats().recoveries[1] == 1);  // B still won it
+  // Leniency off: lost.
+  Sim b = play(0.f, 5.f, 3.f);
+  REQUIRE(b.log[0].result == EventResult::Fail);
+  // Cut out in flight with the mate 3 m off: a clear interception.
+  Sim c = play(0.7f, 15.f, 3.f);
+  REQUIRE(c.n == 2);
+  REQUIRE(c.log[0].result == EventResult::Fail);
+  REQUIRE(c.log[1].type == EventType::Interception);
+  // ... but with the mate 1 m off it was a challenge: completed, no interception.
+  Sim d = play(0.7f, 15.f, 1.f);
+  REQUIRE(d.n == 1);
+  REQUIRE(d.log[0].result == EventResult::Success);
+  // Nobody from A near: lost.
+  Sim e = play(1.f, 5.f, 99.f);
+  REQUIRE(e.log[0].result == EventResult::Fail);
+}
+
+TEST_CASE("events: pass cooldown drops a burst of passes") {
+  // #7 -> #9 -> #7 -> #9, 10 m each at 30 m/s with one-frame touches: about
+  // 0.4 s apart. Then a pass 2 s later.
+  auto play = [](float cooldown) {
+    Sim s;
+    s.p.pass_cooldown_s = cooldown;
+    for (int k = 0; k < 10; ++k) s.frame(0.f, 0.f, 7, 1);
+    for (int i = 0; i < 3; ++i) {
+      const float a = (i % 2) ? 10.f : 0.f, b = (i % 2) ? 0.f : 10.f;
+      s.fly(a, 0.f, b, 0.f, 30.f);
+      s.frame(b, 0.f, (i % 2) ? 7 : 9, 1);
+    }
+    for (int k = 0; k < 50; ++k) s.frame(10.f, 0.f, 9, 1);
+    s.fly(10.f, 0.f, 25.f, 0.f, 15.f);
+    for (int k = 0; k < 5; ++k) s.frame(25.f, 0.f, 7, 1);
+    return s;
+  };
+  REQUIRE(play(0.f).d.team_stats().passes[0] == 4);
+  const Sim c = play(0.8f);
+  REQUIRE(c.d.team_stats().passes[0] == 2);  // the first of the burst, and the later one
+  REQUIRE(c.d.team_stats().passes_ok[0] == 2);
+}
 
 TEST_CASE("events: completed pass, interception, out of play, shot and key pass") {
   Sim s;
@@ -2183,6 +2475,19 @@ TEST_CASE("scorebug: stacked layout, lone letters as digits, known codes as hint
   REQUIRE(code_name_score("NFO", "Nottingham Forest") >= 2);
   REQUIRE(code_name_score("XYZ", "Arsenal") == -1);
   REQUIRE(code_name_score("RSE", "Arsenal") == -1);  // must start the name
+}
+
+TEST_CASE("team code aliases: Augsburg is FCA as well as AUG") {
+  espn::TeamEntry aug{1, "AUG", "FC Augsburg", ""};
+  REQUIRE(espn::team_has_code(aug, "AUG"));
+  REQUIRE(espn::team_has_code(aug, "FCA"));
+  espn::TeamEntry fca{2, "FCA", "Augsburg", ""};  // a provider that already says FCA
+  REQUIRE(espn::team_has_code(fca, "AUG"));
+  REQUIRE(std::string(espn::team_alt_code("FC Augsburg", "AUG", 0)) == "FCA");
+  REQUIRE(espn::team_alt_code("FC Augsburg", "AUG", 1) == nullptr);
+  espn::TeamEntry bvb{3, "BVB", "Borussia Dortmund", ""};
+  REQUIRE_FALSE(espn::team_has_code(bvb, "FCA"));
+  REQUIRE(espn::team_alt_code("Borussia Dortmund", "BVB", 0) == nullptr);
 }
 
 namespace {

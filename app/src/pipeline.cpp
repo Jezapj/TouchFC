@@ -68,6 +68,10 @@ void Pipeline::join() {
                     " frames; fits";
     for (int i = 0; i < kFitRejectCount; ++i)
       if (reject_n_[i]) s += std::string(" ") + fit_reject_name(static_cast<FitReject>(i)) + " " + std::to_string(reject_n_[i]);
+    if (mirror_n_) s += "; mirrored ids fixed " + std::to_string(mirror_n_);
+    s += "; camera fits kept " + std::to_string(camera_fit_n_) + ", camera samples " + std::to_string(cam_prior_.samples());
+    if (jump_take_n_) s += "; jumps taken (old fit off the lines) " + std::to_string(jump_take_n_);
+    if (cut_drop_n_) s += "; fits dropped at a cut " + std::to_string(cut_drop_n_);
     log_line(s);
   }
   if (kit_frames_[0]) {
@@ -219,12 +223,16 @@ void Pipeline::run_t2() {
     sp.close_frac = cfg.scene_close_frac;
     slot.scene = static_cast<std::uint8_t>(classify_scene_bgra(slot.bgra.get(), slot.meta.width,
                                                                slot.meta.height, slot.stride, sp, &slot.green_frac));
-    // Keypoints on every kp_interval-th wide frame. Close-ups and set-piece
-    // angles pause the pitch fit, so they are skipped.
-    if (pitch_ && slot.scene == static_cast<std::uint8_t>(Scene::Wide)) {
+    // Keypoints on every kp_interval-th wide frame, and close ones with
+    // kp_close: set pieces and tight goal views often read close on grass
+    // share. The fit checks turn away close-ups with no pitch to fit.
+    const bool kp_scene = slot.scene == static_cast<std::uint8_t>(Scene::Wide) ||
+                          (cfg.kp_close && slot.scene == static_cast<std::uint8_t>(Scene::Close));
+    if (pitch_ && kp_scene) {
       const std::uint32_t every = cfg.kp_interval ? cfg.kp_interval : 1u;
       if (slot.meta.id % every == 0) {
-        const float kp_conf = cfg.conf_keypoint > 0.f ? cfg.conf_keypoint : 0.40f;
+        const float kc = pitch_->rfdetr_head() ? cfg.conf_keypoint_detr : cfg.conf_keypoint;
+        const float kp_conf = kc > 0.f ? kc : 0.40f;
         pitch_->run(slot, kp_conf);
       }
     }
@@ -265,6 +273,7 @@ void Pipeline::update_possession(FrameSlot& slot) {
     by = slot.pitch_y[static_cast<std::uint32_t>(ball)];
   }
   float best_d = 1e9f;
+  float team_d[2] = {1e9f, 1e9f};  // nearest of each team, squared
   std::uint16_t track = 0;
   std::uint8_t team = 0;
   if (have) {
@@ -274,6 +283,8 @@ void Pipeline::update_possession(FrameSlot& slot) {
       const float dx = slot.pitch_x[i] - bx;
       const float dy = slot.pitch_y[i] - by;
       const float d = dx * dx + dy * dy;
+      if (slot.det_team[i] == 1 || slot.det_team[i] == 2)
+        team_d[slot.det_team[i] - 1] = std::fmin(team_d[slot.det_team[i] - 1], d);
       if (d < best_d) {
         best_d = d;
         track = slot.dets[i].track_id;
@@ -299,6 +310,8 @@ void Pipeline::update_possession(FrameSlot& slot) {
     ep.min_shot_xg = cfg.min_shot_xg;
     ep.key_pass_window_s = cfg.key_pass_window_s;
     ep.key_pass_cooldown_s = cfg.key_pass_cooldown_s;
+    ep.pass_leniency = 0.01f * static_cast<float>(cfg.pass_leniency_pct);
+    ep.pass_cooldown_s = cfg.pass_cooldown_s;
     ep.attack_dir = attack_dir.load(std::memory_order_relaxed);
     ep.rating_pass_k = cfg.rating_pass_k;
     ep.rating_press_mult = cfg.rating_press_mult;
@@ -316,6 +329,7 @@ void Pipeline::update_possession(FrameSlot& slot) {
     f.by = by;
     f.poss_dist_m = limit;
     f.nearest_m = track != 0 ? std::sqrt(best_d) : 99.f;
+    for (int k = 0; k < 2; ++k) f.team_ball_m[k] = team_d[k] < 1e8f ? std::sqrt(team_d[k]) : 99.f;
     if (f.nearest_m <= limit) {
       f.holder = track;
       f.team = team;
@@ -912,50 +926,203 @@ void Pipeline::update_pitch(FrameSlot& slot, const Config& cfg) {
   slot.gmc_cost = motion.cost;
   slot.gmc_ok = motion.ok ? 1 : 0;
 
+  // A cut between two grass shots can still match as camera motion and carry
+  // the old fit into the new shot. Its sign: the motion cost jumps well above
+  // its recent level and the carried fit loses most of its painted lines. A
+  // fast pan raises the cost gradually; a soft picture never had the lines.
+  if (motion.ok) {
+    if (gmc_cost_n_ >= 4 && calib_.valid() && !calib_.manual() && held_support_ >= 0.1f) {
+      const std::uint32_t k = std::min<std::uint32_t>(gmc_cost_n_, 8u);
+      float c[8];
+      std::copy(gmc_costs_, gmc_costs_ + k, c);
+      std::nth_element(c, c + k / 2, c + k);
+      const float med = c[k / 2];
+      if (motion.cost > std::max(2.5f * med, med + 5.f)) {
+        const float now = line_support(slot.bgra.get(), iw, ih, stride, calib_.current(), lp).support;
+        if (now < 0.5f * held_support_) {
+          calib_.drop();
+          held_support_ = 0.f;
+          ++cut_drop_n_;
+        }
+      }
+    }
+    gmc_costs_[gmc_cost_n_++ % 8u] = motion.cost;
+  }
+
   bool offered = false;
-  if (wide && slot.kp_fresh && slot.kp_n >= 6) {
-    offered = true;
+  const bool close = cfg.kp_close && slot.scene == static_cast<std::uint8_t>(Scene::Close);
+  if ((wide || close) && slot.kp_fresh) {
     float sx[32], sy[32], dx[32], dy[32];
     const int n = slot.kp_n;
-    for (int i = 0; i < n; ++i) {
-      sx[i] = slot.kp_x[static_cast<std::uint32_t>(i)];
-      sy[i] = slot.kp_y[static_cast<std::uint32_t>(i)];
-      pitch_landmark_m(slot.kp_id[static_cast<std::uint32_t>(i)], dx[i], dy[i]);
-    }
-    // Top 10% of player boxes: the horizon must sit above them.
+    // Pitch metres of each keypoint; mirrored: the other end (x -> -x).
+    auto load = [&](bool mirror) {
+      for (int i = 0; i < n; ++i) {
+        sx[i] = slot.kp_x[static_cast<std::uint32_t>(i)];
+        sy[i] = slot.kp_y[static_cast<std::uint32_t>(i)];
+        pitch_landmark_m(slot.kp_id[static_cast<std::uint32_t>(i)], dx[i], dy[i]);
+        if (mirror) dx[i] = -dx[i];
+      }
+    };
+    load(false);
+    // Top 10% of player boxes: the horizon must sit above them. Needs a few
+    // boxes: with 2 to 4 the top one decides, and one spectator or false box
+    // past the far touchline would veto a good fit.
     float tops[kMaxDetections];
     int nt = 0;
     for (std::uint32_t i = 0; i < slot.det_count; ++i)
       if (slot.dets[i].class_id <= 1) tops[nt++] = slot.dets[i].y;
     float head_y = -1.f;
-    if (nt > 0) {
+    if (nt >= 5) {
       std::nth_element(tops, tops + nt / 10, tops + nt);
       head_y = tops[nt / 10];
     }
     Homography fitted;
-    fit_homography_ransac(sx, sy, dx, dy, n, params.inlier_m, fitted);
-    Homography snapped;
-    LineFitStats ls;
-    if (fitted.valid && line_refine(slot.bgra.get(), iw, ih, stride, fitted, lp, snapped, ls)) fitted = snapped;
-    if (fitted.valid) ls = line_support(slot.bgra.get(), iw, ih, stride, fitted, lp);
-    line_support_ = ls.support;
-    last_reject_ = fitted.valid && ls.support < lp.min_support
-                       ? FitReject::Lines
-                       : calib_.offer(fitted, sx, sy, dx, dy, n, W, H, head_y, params);
+    bool few = false, defer = false;
+    // A jump whose new fit sits on the painted lines and whose held fit sits
+    // on under half as many is a cut that camera motion carried the old fit
+    // across: take it now. A wrong-end fit lands on the same symmetric lines,
+    // so it still waits.
+    auto take_jump = [&](FitReject r) {
+      if (r != FitReject::Jump || !calib_.valid() || calib_.manual() || line_support_ <= 0.f) return r;
+      const float held = line_support(slot.bgra.get(), iw, ih, stride, calib_.current(), lp).support;
+      if (held >= 0.5f * line_support_) return r;
+      calib_.take(fitted);
+      ++jump_take_n_;
+      return FitReject::None;
+    };
+    // Kept fits carry their line support into the cut check.
+    auto kept = [&](FitReject r) {
+      if (r == FitReject::None) held_support_ = line_support_;
+      return r;
+    };
+    // Tight broadcast shots often hold only 4 or 5 landmarks. Those fit a
+    // pitch exactly, so the points must not lie on one line on the pitch; the
+    // pose checks and the jump hold do the rest. Line support has its own
+    // floor here: on soft pictures it reads near 0 on right fits too.
+    // With the camera placed, such a view goes to the camera fit instead: a
+    // free fit through 4 or 5 points is right at them and often far off
+    // elsewhere in the picture.
+    auto fit_offer = [&]() {
+      fit_homography_ransac(sx, sy, dx, dy, n, params.inlier_m, fitted, 4);
+      few = false;
+      if (fitted.valid) {
+        int inl = 0;
+        float mx = 0.f, my = 0.f, ix[32], iy[32];
+        for (int i = 0; i < n; ++i) {
+          float X, Y;
+          if (!apply_homography(fitted, sx[i], sy[i], X, Y) || std::hypot(X - dx[i], Y - dy[i]) > params.inlier_m)
+            continue;
+          ix[inl] = dx[i];
+          iy[inl] = dy[i];
+          mx += dx[i];
+          my += dy[i];
+          ++inl;
+        }
+        few = inl < 6;
+        if (few && cam_prior_.ready() && cfg.kp_min_camera < 5) {
+          defer = true;
+          return FitReject::Inliers;
+        }
+        if (few && inl > 0) {
+          mx /= static_cast<float>(inl);
+          my /= static_cast<float>(inl);
+          float a = 0.f, b = 0.f, c = 0.f;
+          for (int i = 0; i < inl; ++i) {
+            a += (ix[i] - mx) * (ix[i] - mx);
+            b += (ix[i] - mx) * (iy[i] - my);
+            c += (iy[i] - my) * (iy[i] - my);
+          }
+          a /= static_cast<float>(inl);
+          b /= static_cast<float>(inl);
+          c /= static_cast<float>(inl);
+          const float minor = 0.5f * (a + c) - std::sqrt(0.25f * (a - c) * (a - c) + b * b);
+          if (minor < 2.f) return FitReject::Spread;  // under ~1.4 m off one line
+        }
+      }
+      Homography snapped;
+      LineFitStats ls;
+      if (fitted.valid && line_refine(slot.bgra.get(), iw, ih, stride, fitted, lp, snapped, ls)) fitted = snapped;
+      if (fitted.valid) ls = line_support(slot.bgra.get(), iw, ih, stride, fitted, lp);
+      line_support_ = ls.support;
+      const float need = few ? cfg.line_min_support_few : lp.min_support;
+      return fitted.valid && ls.support < need
+                 ? FitReject::Lines
+                 : kept(take_jump(calib_.offer(fitted, sx, sy, dx, dy, n, W, H, head_y, params)));
+    };
+    bool mirrored = false;
+    last_reject_ = FitReject::Few;
+    if (n >= 4) {
+      offered = true;
+      last_reject_ = fit_offer();
+      // Mirrored ids: one penalty area looks like the other, and a model that
+      // names the wrong end gives a fit with image right as -x. The same points
+      // with x -> -x are that end, correctly; offer keeps the jump hold, so a
+      // wrong flip still needs a second fit that agrees.
+      if (last_reject_ == FitReject::Orient && !defer) {
+        load(true);
+        last_reject_ = fit_offer();
+        mirrored = true;
+        if (last_reject_ == FitReject::None || last_reject_ == FitReject::Jump) ++mirror_n_;
+      }
+      // A kept fit from 6 or more points places the camera.
+      CameraPose pose;
+      if (last_reject_ == FitReject::None && !few && decompose_camera(fitted, W, H, pose) &&
+          !on_pitch(static_cast<float>(pose.C[0]), static_cast<float>(pose.C[1]), 0.f) && pose.C[2] > 2.0 &&
+          std::fabs(pose.roll_deg) < 10.0)
+        cam_prior_.add(pose);
+    }
+    // No free fit, or too few points for one: with the camera placed, 2 or 3
+    // points pin the view. Both ends are tried; the wrong one rarely fits the
+    // known camera.
+    cand_camera_ = false;
+    if (last_reject_ != FitReject::None && last_reject_ != FitReject::Jump && cam_prior_.ready() &&
+        cfg.kp_min_camera < 5 && n >= std::max(2, static_cast<int>(cfg.kp_min_camera))) {
+      offered = true;
+      cand_camera_ = true;
+      double C[3], roll;
+      cam_prior_.get(C, roll);
+      const int need_inl = n >= 3 ? 3 : 2;
+      Homography cf[2];
+      int inl[2] = {0, 0};
+      for (int m = 0; m < 2; ++m) {
+        load(m == 1);
+        fit_camera(C, roll, 3.f, W, H, sx, sy, dx, dy, n, params.inlier_m, cf[m], inl[m]);
+      }
+      const int m = inl[1] > inl[0] || (inl[1] == inl[0] && cf[1].valid && (!cf[0].valid || cf[1].rms_m < cf[0].rms_m));
+      load(m == 1);
+      mirrored = m == 1;
+      fitted = cf[m];
+      if (!fitted.valid || inl[m] < need_inl) {
+        last_reject_ = FitReject::Inliers;
+      } else {
+        Homography snapped;
+        LineFitStats ls;
+        if (line_refine(slot.bgra.get(), iw, ih, stride, fitted, lp, snapped, ls)) fitted = snapped;
+        ls = line_support(slot.bgra.get(), iw, ih, stride, fitted, lp);
+        line_support_ = ls.support;
+        last_reject_ = ls.support < cfg.line_min_support_few
+                           ? FitReject::Lines
+                           : kept(take_jump(calib_.offer(fitted, sx, sy, dx, dy, n, W, H, head_y, params, need_inl)));
+        if (last_reject_ == FitReject::None || last_reject_ == FitReject::Jump) ++camera_fit_n_;
+      }
+    }
     ++reject_n_[static_cast<int>(last_reject_)];
+    cand_rms_m_ = fitted.valid ? fitted.rms_m : 0.f;
+    cand_kp_n_ = static_cast<std::uint8_t>(n);
     if (pitch_logs_ < 6) {
       ++pitch_logs_;
-      log_line("pitch fit: " + std::to_string(n) + " pts, error " + std::to_string(fitted.rms_m) +
-               " m, " + fit_reject_name(last_reject_));
+      log_line("pitch fit: " + std::to_string(n) + " pts, error " + std::to_string(fitted.rms_m) + " m, " +
+               fit_reject_name(last_reject_) + (mirrored ? " (mirrored)" : "") + (cand_camera_ ? " (camera)" : ""));
     }
   }
 
   const std::uint32_t every = cfg.line_interval ? cfg.line_interval : 1u;
-  if (!offered && wide && calib_.valid() && slot.meta.id % every == 0) {
+  if (!offered && (wide || close) && calib_.valid() && slot.meta.id % every == 0) {
     Homography refined;
     LineFitStats ls;
     const bool ok = line_refine(slot.bgra.get(), iw, ih, stride, calib_.current(), lp, refined, ls);
     line_support_ = ls.support;
+    held_support_ = ls.support;
     if (ok && ls.support >= lp.min_support) calib_.track(refined, W, H, params);
   }
 
@@ -967,6 +1134,9 @@ void Pipeline::update_pitch(FrameSlot& slot, const Config& cfg) {
   slot.reproj_m = h.rms_m;
   slot.pitch_age = static_cast<std::uint16_t>(calib_.age() > 65535 ? 65535 : calib_.age());
   slot.pitch_reject = static_cast<std::uint8_t>(last_reject_);
+  slot.cand_rms_m = cand_rms_m_;
+  slot.cand_kp_n = cand_kp_n_;
+  slot.cand_camera = cand_camera_ ? 1 : 0;
   slot.pitch_manual = calib_.manual() ? 1 : 0;
   for (int k = 0; k < 9; ++k) slot.pitch_h[static_cast<std::uint32_t>(k)] = h.h[k];
   for (std::uint32_t i = 0; i < slot.det_count; ++i) {
@@ -1109,6 +1279,7 @@ void Pipeline::update_play(FrameSlot& slot, const Config& cfg) {
       Event evs[4];
       EventParams ep;
       ep.pass_min_dist_m = cfg.pass_min_dist_m;
+      ep.pass_cooldown_s = cfg.pass_cooldown_s;
       ep.attack_dir = attack_dir.load(std::memory_order_relaxed);
       ep.rating_loss_k = cfg.rating_loss_k;
       ep.rating_loss_base = cfg.rating_loss_base;
@@ -1403,6 +1574,7 @@ void Pipeline::run_t3() {
         set_anchor(command);
       } else if (command.type == CmdType::ResetHomography) {
         calib_.reset();
+        cam_prior_.reset();
         for (bool& a : anchor_set_) a = false;
       }
     }

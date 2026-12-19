@@ -135,6 +135,7 @@ struct Config {
   float iou_match_thresh = 0.30f;
   // Pitch
   float conf_keypoint = 0.40f;
+  float conf_keypoint_detr = 0.35f;  // RF-DETR findable score: lower and narrower than YOLO-pose
   float h_max_rms_m = 1.5f;        // reject a pitch fit above this error
   float h_jump_m = 3.f;            // a fit this far from the prediction waits one more fit
   float h_smooth = 0.4f;           // weight of a new fit against the prediction
@@ -142,6 +143,7 @@ struct Config {
   float line_search_px = 12.f;     // line search +- px, at 1920 wide
   float line_contrast = 18.f;      // painted line over grass, grey levels
   float line_min_support = 0.35f;  // share of in-view markings on painted lines
+  float line_min_support_few = 0.1f;  // ... for a fit from 4 or 5 keypoints
   float scene_wide_frac = 0.28f;   // grass share of the frame for a wide shot
   float scene_mid_frac = 0.15f;    // ... and of the middle third
   float scene_close_frac = 0.12f;  // below this grass share: not a pitch view
@@ -164,6 +166,7 @@ struct Config {
   float min_shot_xg = 0.01f;         // a shot worth less is not counted
   float key_pass_window_s = 5.f;     // completed pass then shot by the same team
   float key_pass_cooldown_s = 1.5f;  // one key pass per team in this long
+  float pass_cooldown_s = 0.8f;      // a pass ending this soon after the last one counted is not counted (0 off)
   // TFC rating (spec 11.5): xT-based, shown as rating_base + contributions
   float rating_pass_k = 3.f;
   float rating_press_mult = 1.25f;
@@ -234,7 +237,10 @@ struct Config {
   std::uint8_t bug_provider_wait_s = 75;  // a provider goal not seen on the scorebug: taken once the clock is this far past it
   std::uint8_t replay_fps = 50;      // mini replay thumbnails a second (kReplayFpsMin..kReplayFpsMax)
   std::uint8_t bug_card_text = 1;    // a "Red Card" / "Yellow Card" caption read by the scorebug OCR adds that card
-  std::uint8_t pad_end[3]{};         // explicit: no implicit padding (SeqLock copies the bytes)
+  std::uint8_t pass_leniency_pct = 70;  // contested receptions count as completed passes (EventParams::pass_leniency)
+  std::uint8_t kp_min_camera = 3;  // fewest keypoints for a fit with the camera's known position (2 to 4; 5 off)
+  std::uint8_t kp_close = 1;       // keypoint model on close shots too, not only wide ones
+  std::uint8_t pad_end[4]{};     // explicit: no implicit padding (SeqLock copies the bytes)
 };
 
 // Config.layers: overlay pieces the user can switch off.

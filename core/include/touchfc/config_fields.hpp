@@ -55,7 +55,8 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(ball_max_speed, Detection, "ball max speed, widths/s", 0.5f, 4.f, "Fastest the ball may cross the picture, in widths per second. A faster jump is ignored."),
     TOUCHFC_CFG(ball_park_s, Detection, "spare ball after s alone", 0.5f, 10.f, "A ball sitting alone and still this long is treated as a spare ball off the pitch."),
 
-    TOUCHFC_CFG(conf_keypoint, Pitch, "keypoint confidence", 0.05f, 0.95f, "Lowest score for a pitch landmark to be used in the pitch fit."),
+    TOUCHFC_CFG(conf_keypoint, Pitch, "keypoint confidence", 0.05f, 0.95f, "Lowest score for a pitch landmark to be used in the pitch fit (YOLO-pose pitch model)."),
+    TOUCHFC_CFG(conf_keypoint_detr, Pitch, "keypoint confidence (RF-DETR)", 0.05f, 0.95f, "Lowest findable score for a landmark from an RF-DETR pitch model. Its scores sit lower, about 0.3 to 0.7."),
     TOUCHFC_CFG(kp_interval, Pitch, "keypoint interval", 1, 16, "Run the pitch keypoint model every Nth wide frame. Higher saves GPU; camera motion carries the fit between."),
     TOUCHFC_CFG(h_max_rms_m, Pitch, "fit max error m", 0.3f, 4.f, "A pitch fit with more error than this (metres) is thrown away."),
     TOUCHFC_CFG(h_jump_m, Pitch, "fit jump m", 0.5f, 10.f, "A new fit this far (metres) from the predicted one waits for a second fit before it is trusted."),
@@ -66,6 +67,9 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(line_search_px, Pitch, "line search px", 4.f, 40.f, "How far (px at 1920 wide) either side of a predicted line to look for the painted one."),
     TOUCHFC_CFG(line_contrast, Pitch, "line contrast", 5.f, 60.f, "How much brighter than the grass a painted line must be."),
     TOUCHFC_CFG(line_min_support, Pitch, "line min support", 0.05f, 0.9f, "Share of expected markings that must land on painted lines for a line refit to count."),
+    TOUCHFC_CFG(kp_min_camera, Pitch, "fewest keypoints, camera fit", 2, 5, "Once a few good fits have placed the main camera, a view from it fits from this many keypoints (a free fit needs 4), and views with under 6 use it. Tight goal shots often show 2 or 3. 2 is the most lenient and has no spare point to check the fit; 3 is safer; 5 turns the camera fit off."),
+    TOUCHFC_CFG(kp_close, Pitch, "keypoints on close shots", 0, 1, "1: the pitch keypoint model also runs on shots the grass sliders call close (set pieces, crowded boxes, tight goal views), and a fit is kept only if it passes every check. 0: wide shots only, as before."),
+    TOUCHFC_CFG(line_min_support_few, Pitch, "line min support, few keypoints", 0.05f, 0.9f, "The same share for a fit from only 4 or 5 keypoints (tight broadcast shots). Raise it if wrong fits get through on tight shots; on soft pictures right fits read low too."),
     TOUCHFC_CFG(green_margin, Pitch, "green margin", 2, 30, "Grass test: green must beat red and blue by this much."),
     TOUCHFC_CFG(green_min, Pitch, "green minimum", 10, 120, "Grass test: green must be at least this bright."),
     TOUCHFC_CFG(scene_wide_frac, Pitch, "wide: grass share", 0.05f, 0.9f, "Grass share of the frame needed to call a shot wide. Tracking runs on wide shots only."),
@@ -91,6 +95,8 @@ inline constexpr CfgField kConfigFields[] = {
 
     TOUCHFC_CFG(poss_dist_m, Events, "possession distance m", 0.3f, 5.f, "Ball within this distance of a player's feet gives that player possession."),
     TOUCHFC_CFG(pass_min_dist_m, Events, "pass min distance m", 1.f, 30.f, "Ball moves shorter than this between players do not count as passes."),
+    TOUCHFC_CFG(pass_leniency_pct, Events, "pass completion leniency %", 0, 100, "An opponent winning the ball while a team-mate of the passer is also at it counts as a completed pass, not a lost one. Higher gives the benefit of the doubt from further away (up to 5 m; 2.5 m for a ball cut out in flight). 0 off: every opponent touch is a lost pass."),
+    TOUCHFC_CFG(pass_cooldown_s, Events, "pass cooldown s", 0.f, 5.f, "A pass ending within this long of the last pass counted is not counted. Stops a burst of passes from a flickering ball or player. 0 off."),
     TOUCHFC_CFG(ball_flight_min_mps, Events, "ball flight min m/s", 1.f, 30.f, "Ball speed above which it is taken to be travelling between players."),
     TOUCHFC_CFG(shot_speed_mps, Events, "shot speed m/s", 2.f, 40.f, "Ball speed toward goal needed for a shot."),
     TOUCHFC_CFG(shot_zone_m, Events, "shot zone m", 10.f, 60.f, "A shot must start this close to the goal."),

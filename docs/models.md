@@ -30,12 +30,32 @@ Told apart from the ONNX outputs; the HUD log line `ORT ready: ... head=` says w
 
 DETR heads skip NMS; the "player confidence" slider is the score cut for every head. The input side comes from the model (D-FINE 640, RF-DETR Nano 384, Base 560).
 
+## Pitch keypoint models
+
+Pick one under **Pitch model** on the start screen, from `pitch_models` in [`config/detectors.json`](../config/detectors.json) (`name`, `file`, `note`); the pick is kept in `profiles/pitch.txt`, and without one the first listed file present is used. `--keypoints file.onnx` overrides it; replay and selftest run without a pitch model unless given one. The head is read from the outputs; the log line `pitch model ready: ... head=` says which.
+
+| Head | Outputs | Input | Score slider |
+|---|---|---|---|
+| `pose` | `[1, 5+3K, anchors]` | letterbox, RGB / 255 | keypoint confidence |
+| `rfdetr` | logits `[1, Q, C]` + keypoints `[1, Q, C*32, D]` | stretch, ImageNet | keypoint confidence (RF-DETR), about 0.3 to 0.7 |
+
+An `rfdetr` model is taken to use the keypoint order of the ifap `football_field_detection` set it was trained on (`kIfapToLandmark` in `pitch_landmarks.hpp`). A model trained on another set needs its own table.
+
+The fit retries a candidate that fails the orientation check with x -> -x: a model that names the wrong penalty area gives exactly that. The join log counts these (`mirrored ids fixed`).
+
+`rfdetr_kp_pitch_v2.onnx`: RF-DETR Keypoint Preview trained on Roboflow on ifap `football_field_detection` v7 (CC BY 4.0), 576 px, 100 epochs. Export the downloaded `weights.pt` with `RFDETRKeypointPreview(pretrain_weights=...).export()`; `rfdetr.from_checkpoint` cannot tell the class from a Roboflow checkpoint.
+
+`rfdetr_kp_pitch_v3.onnx`: the same model trained with `scripts/train_pitch.py` on Kaggle (T4) on the augmented set (1896 train images, pair-aware flips). On the 75 ifap test images: keypoint recall 0.99, precision 0.98, median error 3.7 px at 1280 (v2: 0.97 / 0.54 / 22 px); pitch fits within 2 m on 72% of images (v2 17%), none mirrored. Same speed as v2.
+
+Training it yourself: [`scripts/augment_pitch_coco.py`](../scripts/augment_pitch_coco.py) adds zoomed/rotated copies of the train split (Roboflow keypoint projects have no offline augmentation), then [`scripts/train_pitch.py`](../scripts/train_pitch.py) trains and exports (`--smoke` checks the pipeline on CPU; [`scripts/kaggle_train_pitch.ipynb`](../scripts/kaggle_train_pitch.ipynb) wraps it for Kaggle). It passes `keypoint_flip_pairs` (each slot with its mirror across halfway), so horizontal flips stay correct. An rfdetr-trained export has logits `[1, Q, C+1]` (a spare class column) where Roboflow's has `[1, Q, C]`; the app reads either.
+
 ## Licences, for a build that may be sold
 
 | Part | Licence | Commercial use |
 |---|---|---|
 | D-FINE, DEIM, RT-DETR (lyuwenyu), RF-DETR Nano to Base | Apache 2.0 code | Yes, keep the notice. Check the RF-DETR repo for its larger sizes. |
 | Ultralytics YOLO, RT-DETR in `ultralytics` | AGPL-3.0 or paid licence | Only under AGPL or with their licence. `yolov8n.onnx` and the roboflow/sports pitch model are in this group. |
+| RF-DETR Keypoint Preview | Apache 2.0 code and weights (DINOv2 backbone) | Yes, keep the notice. Not RF-DETR Pose: PML-1.0, self-hosting needs Roboflow Enterprise. |
 | Roboflow Universe football datasets | Usually CC BY 4.0, per project | Yes, with credit. Read the project page of the version you download. |
 | SoccerNet | Research use, under an NDA | No. Fine for testing only. |
 

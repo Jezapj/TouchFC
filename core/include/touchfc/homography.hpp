@@ -167,10 +167,13 @@ inline bool fit_homography(const float* sx, const float* sy, const float* dx, co
 
 // Fit, then keep the sample whose inliers agree within inlier_m. A 4-point
 // sample can always interpolate, so the refit has to see at least 6 points.
+// min_inliers: points that must agree (4 to 32). 4 fits exactly, so a caller
+// taking fewer than 6 needs another check (the painted lines).
 inline bool fit_homography_ransac(const float* sx, const float* sy, const float* dx, const float* dy,
-                                  int n, float inlier_m, Homography& out) noexcept {
+                                  int n, float inlier_m, Homography& out, int min_inliers = 6) noexcept {
   out = {};
-  if (n < 6 || n > 32) return false;
+  if (min_inliers < 4) min_inliers = 4;
+  if (n < min_inliers || n > 32) return false;
   const float limit = inlier_m * inlier_m;
   std::uint32_t rng = 0xA341316Cu ^ static_cast<std::uint32_t>(n * 17);
   int best_n = 0;
@@ -215,7 +218,7 @@ inline bool fit_homography_ransac(const float* sx, const float* sy, const float*
       for (int i = 0; i < ni; ++i) best[i] = inl[i];
     }
   }
-  if (best_n < 6) return false;
+  if (best_n < min_inliers) return false;
   float fx[32], fy[32], gx[32], gy[32];
   for (int i = 0; i < best_n; ++i) {
     fx[i] = sx[best[i]];

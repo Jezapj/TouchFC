@@ -36,6 +36,9 @@ struct FrameSlot {
   std::array<float, 9> pitch_h{};  // image -> pitch, valid when pitch_valid
   std::uint16_t pitch_age = 0;     // frames since the last accepted fit
   std::uint8_t pitch_reject = 0;   // FitReject of the last keypoint fit
+  float cand_rms_m = 0.f;
+  std::uint8_t cand_kp_n = 0;     // keypoints that fit had
+  std::uint8_t cand_camera = 0;   // 1: fitted with the known camera position          // error of that fit, accepted or not
   std::uint8_t pitch_manual = 0;
   float gmc_cost = 0.f;
   float line_support = 0.f;  // share of in-view markings on painted lines

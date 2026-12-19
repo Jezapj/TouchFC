@@ -813,7 +813,7 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
       seen_s_ = now_s();
     }
   }
-  const char* hh = m_.teams_ok ? m_.team[0].code : nullptr;
+  const char* hh = m_.teams_ok ? m_.team[0].code : nullptr;  // reassigned below if a code alias reads
   const char* ha = m_.teams_ok ? m_.team[1].code : nullptr;
   // Word boxes first (each score tied to the code beside it); the flat text
   // read as a fallback, which with the teams known must name both.
@@ -833,8 +833,59 @@ bool Services::on_read(const char* text, const std::vector<BugWord>& words, cons
     }
     return true;
   };
-  if (!parse_scorebug_words(words.data(), static_cast<int>(words.size()), r, hh, ha, ch, ca)) {
-    if (!parse_flat(text, r)) return false;
+  auto parse_any = [&] {
+    return parse_scorebug_words(words.data(), static_cast<int>(words.size()), r, hh, ha, ch, ca) || parse_flat(text, r);
+  };
+  // Sides a read found: 0 none (or no read), 2 both scores.
+  auto sides = [](bool ok, const ScorebugRead& x) {
+    return ok ? (x.home_score >= 0 ? 1 : 0) + (x.away_score >= 0 ? 1 : 0) : 0;
+  };
+  bool read = parse_any();
+  // The bug may show another code for a team ("FCA" for Augsburg, picked as
+  // "AUG", or back again). Every read that does not find both teams tries
+  // the other codes the team has; the one finding more sides is kept, and
+  // its codes become the teams' when it finds both.
+  if (m_.teams_ok && sides(read, r) < 2) {
+    const char* base[2] = {m_.team[0].code, m_.team[1].code};
+    const char* alt[2][3] = {{base[0]}, {base[1]}};
+    int na[2] = {1, 1};
+    for (int s = 0; s < 2; ++s)
+      while (na[s] < 3)
+        if (const char* c = espn::team_alt_code(m_.team[s].name, base[s], na[s] - 1)) alt[s][na[s]++] = c;
+        else break;
+    ScorebugRead best = r;
+    bool best_ok = read;
+    int best_a = 0, best_b = 0;
+    for (int a = 0; a < na[0]; ++a)
+      for (int b = 0; b < na[1]; ++b) {
+        if ((a == 0 && b == 0) || sides(best_ok, best) == 2) continue;
+        hh = alt[0][a];
+        ha = alt[1][b];
+        const bool ok = parse_any();
+        if (sides(ok, r) > sides(best_ok, best)) {
+          best = r;
+          best_ok = ok;
+          best_a = a;
+          best_b = b;
+        }
+      }
+    r = best;
+    read = best_ok;
+    hh = alt[0][best_a];
+    ha = alt[1][best_b];
+    if ((best_a || best_b) && sides(read, r) == 2) {
+      log_line(std::string("scorebug shows ") + hh + " v " + ha + " for " + base[0] + " v " + base[1]);
+      char keep[2][sizeof(m_.team[0].code)];
+      std::snprintf(keep[0], sizeof(keep[0]), "%s", hh);
+      std::snprintf(keep[1], sizeof(keep[1]), "%s", ha);
+      for (int s = 0; s < 2; ++s) std::snprintf(m_.team[s].code, sizeof(m_.team[s].code), "%s", keep[s]);
+      hh = m_.team[0].code;
+      ha = m_.team[1].code;
+      dirty_ = true;
+    }
+  }
+  if (!read) {
+    return false;
   } else if (r.home_score < 0 || r.away_score < 0) {
     ScorebugRead alt;
     if (parse_flat(text, alt)) {
@@ -1058,7 +1109,7 @@ bool Services::resolve_codes(const std::string& league, const std::vector<espn::
     ids[s] = override_id(league, codes[s]);
     if (!ids[s])
       for (const auto& t : list)
-        if (t.code == codes[s]) ids[s] = t.id;
+        if (espn::team_has_code(t, codes[s])) ids[s] = t.id;
     if (!ids[s]) {
       int best = 0, ties = 0;
       for (const auto& t : list) {
@@ -1090,7 +1141,7 @@ int Services::code_candidates(const std::string& league, const std::vector<espn:
     if (t.id == known) add(known);
   add(override_id(league, code));
   for (const auto& t : list)
-    if (t.code == code) add(t.id);
+    if (espn::team_has_code(t, code)) add(t.id);
   int best = 0, ties = 0;
   std::uint32_t fit = 0;
   for (const auto& t : list) {

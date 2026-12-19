@@ -5,6 +5,7 @@
 #include "pitch_model.hpp"
 
 #include "touchfc/blocking_spsc.hpp"
+#include "touchfc/camera_prior.hpp"
 #include "touchfc/gmc.hpp"
 #include "touchfc/homography.hpp"
 #include "touchfc/image_gmc.hpp"
@@ -217,6 +218,17 @@ class Pipeline {
   float anchor_y_[32]{};
   int pitch_logs_ = 0;
   std::uint32_t reject_n_[kFitRejectCount]{};  // fits per outcome, logged at join
+  float cand_rms_m_ = 0.f;                     // error of the last keypoint fit, kept or not
+  std::uint8_t cand_kp_n_ = 0;
+  bool cand_camera_ = false;                   // that fit used the camera prior
+  CameraPrior cam_prior_{};                    // main camera position from good fits
+  std::uint32_t camera_fit_n_ = 0;             // fits kept through the camera prior
+  std::uint32_t mirror_n_ = 0;                 // fits passed only after x -> -x
+  std::uint32_t jump_take_n_ = 0;              // jumps taken at once: the held fit was off the lines
+  std::uint32_t cut_drop_n_ = 0;               // fits dropped at a cut camera motion missed
+  float held_support_ = 0.f;                   // line support of the held fit, last measured
+  float gmc_costs_[8]{};                       // recent camera-motion costs, ring
+  std::uint32_t gmc_cost_n_ = 0;
   std::uint32_t pitch_frames_ = 0, pitch_valid_frames_ = 0;
   Lab seed_[2]{};
   bool seed_ok_[2]{};

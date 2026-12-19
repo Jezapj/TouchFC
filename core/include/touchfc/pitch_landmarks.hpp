@@ -53,6 +53,16 @@ inline constexpr const char* kPitchLandmarkName[kPitchLandmarks] = {
     "R goal line, box B", "R corner B",       "centre circle L",    "centre circle R",
 };
 
+// The same 32 landmarks in the order of the ifap football_field_detection set
+// (Roboflow Universe, CC BY 4.0) our RF-DETR pitch model is trained on: the
+// centre circle's left and right points sit in the centre column (slots 13 and
+// 18), not at the end. Slot -> landmark id above. Found by a homography fit
+// over the whole set.
+inline constexpr std::uint8_t kIfapToLandmark[kPitchLandmarks] = {
+    0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 30, 13, 14,
+    15, 16, 31, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+};
+
 inline void pitch_landmark_m(int index, float& X, float& Y) noexcept {
   const PitchM p = kPitchLandmarkM[index];
   X = p.x;

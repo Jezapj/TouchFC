@@ -23,6 +23,7 @@
 #  include "log.hpp"
 #  include "pitch_model.hpp"
 
+#  include "touchfc/pitch_landmarks.hpp"
 #  include "touchfc/pitch_pose.hpp"
 
 #  include "touchfc/detection.hpp"
@@ -357,6 +358,10 @@ class OrtDetector final : public Detector {
   int logged_frames_ = 0;
 };
 
+// Pitch heads, told apart by the outputs:
+//   Pose    one [1, 5+3K, anchors]: YOLOv8-pose, letterbox, unit norm, landmark order
+//   Rfdetr  logits [1, Q, C] + keypoints [1, Q, C*K, D]: RF-DETR keypoint, stretch,
+//           ImageNet norm, ifap order (kIfapToLandmark)
 class OrtPitch final : public PitchModel {
  public:
   explicit OrtPitch(std::string path) : model_path_(std::move(path)) {}
@@ -368,7 +373,6 @@ class OrtPitch final : public PitchModel {
       session_ = open_session(*env_, model_path_, device);
       Ort::AllocatorWithDefaultOptions alloc;
       input_name_ = session_->GetInputNameAllocated(0, alloc).get();
-      output_name_ = session_->GetOutputNameAllocated(0, alloc).get();
       auto in_shape = session_->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
       if (in_shape.size() != 4 || in_shape[1] != 3) {
         error = "pitch model input is not NCHW with 3 channels";
@@ -376,19 +380,10 @@ class OrtPitch final : public PitchModel {
       }
       side_ = in_shape[2] > 0 ? static_cast<std::uint32_t>(in_shape[2]) : 640;
       input_tensor_.assign(3ull * side_ * side_, 0.f);
-      auto out_shape = session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-      if (out_shape.size() != 3 || out_shape[1] < 8 || ((out_shape[1] - 5) % 3) != 0) {
-        error = "pitch model output is not [1, 5+3K, anchors]";
-        return false;
-      }
-      num_keypoints_ = static_cast<std::uint32_t>((out_shape[1] - 5) / 3);
-      num_anchors_ = static_cast<std::uint32_t>(out_shape[2]);
-      if (num_keypoints_ > 32) {
-        error = "pitch model has more than 32 keypoints";
-        return false;
-      }
+      if (!pick_head(alloc, error)) return false;
       run_tensor();  // warm-up, as for the detector
-      log_line("pitch model ready: " + model_path_ + " on " + device + " keypoints=" + std::to_string(num_keypoints_));
+      log_line("pitch model ready: " + model_path_ + " on " + device + (rfdetr_ ? " head=rfdetr" : " head=pose") +
+               " input=" + std::to_string(side_) + " keypoints=" + std::to_string(num_keypoints_));
       return true;
     } catch (const Ort::Exception& ex) {
       error = ex.what();
@@ -400,14 +395,21 @@ class OrtPitch final : public PitchModel {
     slot.kp_fresh = 0;
     slot.kp_n = 0;
     try {
-      const LetterboxParams lb = make_letterbox(slot.meta.width, slot.meta.height, side_);
+      const LetterboxParams lb = rfdetr_ ? make_stretch(slot.meta.width, slot.meta.height, side_)
+                                         : make_letterbox(slot.meta.width, slot.meta.height, side_);
       bgra_letterbox_to_chw(slot.bgra.get(), slot.meta.width, slot.meta.height, slot.stride,
                             input_tensor_.data(), lb);
+      if (rfdetr_) normalize_imagenet_chw(input_tensor_.data(), side_);
       auto outputs = run_tensor();
-      if (outputs.empty() || !outputs[0].IsTensor()) return;
+      if (outputs.size() != n_out_ || !outputs[0].IsTensor()) return;
       PitchKeypoint found[32];
-      const std::uint32_t n = decode_pitch_pose(outputs[0].GetTensorData<float>(), num_keypoints_,
-                                                num_anchors_, 0.25f, keypoint_conf, lb, found, 32);
+      const std::uint32_t n =
+          rfdetr_ ? decode_pitch_rfdetr(outputs[0].GetTensorData<float>(), outputs[1].GetTensorData<float>(),
+                                        num_queries_, num_classes_, logit_stride_, num_keypoints_, kp_dim_, 0.25f,
+                                        keypoint_conf,
+                                        lb, kIfapToLandmark, found, 32)
+                  : decode_pitch_pose(outputs[0].GetTensorData<float>(), num_keypoints_, num_anchors_, 0.25f,
+                                      keypoint_conf, lb, found, 32);
       slot.kp_n = static_cast<std::uint8_t>(n);
       for (std::uint32_t i = 0; i < n; ++i) {
         slot.kp_x[i] = found[i].x;
@@ -425,24 +427,91 @@ class OrtPitch final : public PitchModel {
     }
   }
 
+  bool rfdetr_head() const noexcept override { return rfdetr_; }
+
  private:
   std::vector<Ort::Value> run_tensor() {
     Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     const int64_t in_shape[4] = {1, 3, side_, side_};
     Ort::Value in = Ort::Value::CreateTensor<float>(mem, input_tensor_.data(), input_tensor_.size(), in_shape, 4);
     const char* in_names[] = {input_name_.c_str()};
-    const char* out_names[] = {output_name_.c_str()};
-    return session_->Run(Ort::RunOptions{nullptr}, in_names, &in, 1, out_names, 1);
+    const char* out_names[2] = {out_names_[0].c_str(), out_names_[1].c_str()};
+    return session_->Run(Ort::RunOptions{nullptr}, in_names, &in, 1, out_names, n_out_);
+  }
+
+  // Output order for Run: Pose [out], Rfdetr [logits, keypoints].
+  bool pick_head(Ort::AllocatorWithDefaultOptions& alloc, std::string& error) {
+    int logits = -1, kps = -1;
+    std::vector<int64_t> lshape, kshape;
+    const std::size_t n_outputs = session_->GetOutputCount();
+    for (std::size_t i = 0; i < n_outputs && kps < 0; ++i) {
+      const auto shape = session_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+      if (shape.size() == 4) {
+        kps = static_cast<int>(i);
+        kshape = shape;
+      }
+    }
+    // Logits: [1, Q, C] or [1, Q, C+1] for C*32 keypoint slots (rfdetr's own
+    // training adds a spare class column; Roboflow's export doesn't). The
+    // [1, Q, 4] boxes can match too, so a name that says boxes loses.
+    const int64_t kp_classes = kps >= 0 && kshape[2] % kPitchLandmarks == 0 ? kshape[2] / kPitchLandmarks : 0;
+    for (std::size_t i = 0; kp_classes > 0 && i < n_outputs; ++i) {
+      const auto shape = session_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+      if (shape.size() != 3 || shape[1] != kshape[1] || (shape[2] != kp_classes && shape[2] != kp_classes + 1))
+        continue;
+      const std::string name = session_->GetOutputNameAllocated(i, alloc).get();
+      const bool boxy = name.find("det") != std::string::npos || name.find("box") != std::string::npos;
+      if (logits < 0 || !boxy) {
+        logits = static_cast<int>(i);
+        lshape = shape;
+      }
+    }
+    if (kps >= 0) {
+      if (logits < 0 || kshape[1] <= 0 || kshape[3] < 3) {
+        error = "pitch model keypoints [1,Q,C*32,D] without logits [1,Q,C]";
+        return false;
+      }
+      rfdetr_ = true;
+      num_queries_ = static_cast<std::uint32_t>(lshape[1]);
+      num_classes_ = static_cast<std::uint32_t>(kp_classes);
+      logit_stride_ = static_cast<std::uint32_t>(lshape[2]);
+      num_keypoints_ = static_cast<std::uint32_t>(kPitchLandmarks);
+      kp_dim_ = static_cast<std::uint32_t>(kshape[3]);
+      out_names_[0] = session_->GetOutputNameAllocated(static_cast<std::size_t>(logits), alloc).get();
+      out_names_[1] = session_->GetOutputNameAllocated(static_cast<std::size_t>(kps), alloc).get();
+      n_out_ = 2;
+      return true;
+    }
+    auto out_shape = session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    if (out_shape.size() != 3 || out_shape[1] < 8 || ((out_shape[1] - 5) % 3) != 0) {
+      error = "pitch model output is not [1, 5+3K, anchors] or an RF-DETR keypoint head";
+      return false;
+    }
+    num_keypoints_ = static_cast<std::uint32_t>((out_shape[1] - 5) / 3);
+    num_anchors_ = static_cast<std::uint32_t>(out_shape[2]);
+    if (num_keypoints_ > 32) {
+      error = "pitch model has more than 32 keypoints";
+      return false;
+    }
+    out_names_[0] = session_->GetOutputNameAllocated(0, alloc).get();
+    n_out_ = 1;
+    return true;
   }
 
   std::string model_path_;
   std::unique_ptr<Ort::Env> env_;
   std::unique_ptr<Ort::Session> session_;
   std::string input_name_;
-  std::string output_name_;
+  std::string out_names_[2];
+  std::size_t n_out_ = 1;
+  bool rfdetr_ = false;
   std::uint32_t side_ = 640;
   std::uint32_t num_keypoints_ = 0;
   std::uint32_t num_anchors_ = 0;
+  std::uint32_t num_queries_ = 0;
+  std::uint32_t num_classes_ = 0;
+  std::uint32_t logit_stride_ = 0;
+  std::uint32_t kp_dim_ = 0;
   std::vector<float> input_tensor_;
   int logged_frames_ = 0;
 };

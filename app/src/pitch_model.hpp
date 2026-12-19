@@ -14,6 +14,8 @@ class PitchModel {
   virtual ~PitchModel() = default;
   virtual bool prepare(std::string& error) = 0;
   virtual void run(FrameSlot& slot, float keypoint_conf) noexcept = 0;
+  // RF-DETR keypoint head: its scores take Config::conf_keypoint_detr.
+  virtual bool rfdetr_head() const noexcept { return false; }
 };
 
 // Null when ONNX Runtime is not compiled in, or the file cannot be loaded.

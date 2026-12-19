@@ -78,6 +78,36 @@ struct TeamEntry {
   std::string key;  // the provider's own id when it is not a number (GOAL API); id is then its hash
 };
 
+// Codes broadcasters use for a team besides the provider's ("FCA" and "AUG"
+// for Augsburg). An entry fits when the team's name, letters and digits
+// only, lower case, contains its key.
+struct CodeAlias {
+  const char* key;
+  const char* code;
+};
+inline constexpr CodeAlias kCodeAlias[] = {
+    {"augsburg", "FCA"}, {"augsburg", "AUG"},
+};
+
+// The k-th code (k >= 0) other than code that kCodeAlias gives the team
+// named name; nullptr past the last.
+inline const char* team_alt_code(const std::string& name, const char* code, int k) {
+  std::string n;
+  for (const char c : name)
+    if (std::isalnum(static_cast<unsigned char>(c))) n += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  for (const CodeAlias& a : kCodeAlias)
+    if (n.find(a.key) != std::string::npos && std::strcmp(a.code, code) != 0 && k-- == 0) return a.code;
+  return nullptr;
+}
+
+// The team's code is code, or kCodeAlias gives it code as well.
+inline bool team_has_code(const TeamEntry& t, const char* code) {
+  if (t.code == code) return true;
+  for (int k = 0; const char* c = team_alt_code(t.name, t.code.c_str(), k); ++k)
+    if (std::strcmp(c, code) == 0) return true;
+  return false;
+}
+
 // League team list, for the manual search box and scorebug code mapping.
 inline std::vector<TeamEntry> parse_teams(const std::string& text) {
   std::vector<TeamEntry> out;

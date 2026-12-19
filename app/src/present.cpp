@@ -157,6 +157,7 @@ class App {
   std::unique_ptr<Detector> make_detector();
   void load_presets();
   void draw_detector_pick();
+  void draw_pitch_pick();
   void draw_provider_pick();
   void load_provider();
   bool provider_loaded_ = false;
@@ -206,6 +207,9 @@ class App {
   std::uint8_t last_scene_ = 0;
   std::uint8_t last_pitch_valid_ = 0;
   float last_reproj_m_ = 0.f;
+  float last_cand_rms_m_ = 0.f;
+  std::uint8_t last_cand_kp_n_ = 0;
+  std::uint8_t last_cand_camera_ = 0;
   std::array<float, 9> last_pitch_h_{};
   std::array<std::uint8_t, kMaxDetections> last_pitch_ok_{};
   std::uint16_t last_pitch_age_ = 0;
@@ -433,6 +437,9 @@ class App {
   std::vector<DetectorPreset> presets_;
   std::vector<char> preset_ok_;  // file present
   int preset_ = -1;              // -1: --model or the stub
+  std::vector<PitchPreset> pitch_presets_;
+  std::vector<char> pitch_ok_;   // file present
+  int pitch_pick_ = -1;          // -1: --keypoints or none (manual calibration)
   std::unique_ptr<PitchModel> pitch_;
   std::unique_ptr<Pipeline> pipe_;
   std::unique_ptr<Services> services_;
@@ -618,6 +625,9 @@ void App::remember(const FrameSlot& slot) {
   last_pitch_h_ = slot.pitch_h;
   last_pitch_age_ = slot.pitch_age;
   last_pitch_reject_ = slot.pitch_reject;
+  last_cand_rms_m_ = slot.cand_rms_m;
+  last_cand_kp_n_ = slot.cand_kp_n;
+  last_cand_camera_ = slot.cand_camera;
   last_pitch_manual_ = slot.pitch_manual;
   last_gmc_cost_ = slot.gmc_cost;
   last_line_support_ = slot.line_support;
@@ -655,8 +665,8 @@ void App::remember(const FrameSlot& slot) {
     std::fprintf(pitch_dump_, ",");
     for (std::uint32_t k = 0; slot.kp_fresh && k < slot.kp_n; ++k)
       std::fprintf(pitch_dump_, "%u:%.1f:%.1f;", slot.kp_id[k], slot.kp_x[k], slot.kp_y[k]);
-    std::fprintf(pitch_dump_, ",%.3f,%u,%u,%.1f,%.3f\n", slot.line_support, slot.play_dead, slot.play_reasons,
-                 slot.view_angle_deg, slot.player_height_frac);
+    std::fprintf(pitch_dump_, ",%.3f,%u,%u,%.1f,%.3f,%u,%u\n", slot.line_support, slot.play_dead, slot.play_reasons,
+                 slot.view_angle_deg, slot.player_height_frac, slot.cand_kp_n, slot.cand_camera);
   }
   if (slot.kp_fresh) {
     last_kp_n_ = slot.kp_n;
@@ -2817,20 +2827,38 @@ void App::refresh_windows() {
 namespace {
 constexpr const char* kPresetFile = "config/detectors.json";
 constexpr const char* kPresetPick = "profiles/detector.txt";
+constexpr const char* kPitchPick = "profiles/pitch.txt";  // a pitch_models name, or "none"
 }  // namespace
 
 // --detector wins; overlay mode falls back to the last pick, then the first
 // preset whose file is present. Selftest and replay keep the stub unless asked.
+// The pitch model the same way: --keypoints, else in overlay mode the last
+// pick, else the first listed file that is present.
 void App::load_presets() {
   std::ifstream in(kPresetFile);
   if (in) {
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     presets_ = parse_detector_presets(text);
+    pitch_presets_ = parse_pitch_presets(text);
   }
   preset_ok_.assign(presets_.size(), 0);
   std::error_code ec;
   for (std::size_t i = 0; i < presets_.size(); ++i)
     preset_ok_[i] = std::filesystem::is_regular_file(presets_[i].file, ec) ? 1 : 0;
+  pitch_ok_.assign(pitch_presets_.size(), 0);
+  for (std::size_t i = 0; i < pitch_presets_.size(); ++i)
+    pitch_ok_[i] = std::filesystem::is_regular_file(pitch_presets_[i].file, ec) ? 1 : 0;
+  if (args_.keypoints_path.empty() && args_.mode == AppArgs::Mode::Overlay) {
+    std::ifstream last(kPitchPick);
+    std::string name;
+    const bool picked = static_cast<bool>(std::getline(last, name));
+    if (!(picked && name == "none")) {
+      for (std::size_t i = 0; i < pitch_presets_.size(); ++i)
+        if (picked && pitch_presets_[i].name == name && pitch_ok_[i]) pitch_pick_ = static_cast<int>(i);
+      for (std::size_t i = 0; i < pitch_presets_.size() && pitch_pick_ < 0; ++i)
+        if (pitch_ok_[i]) pitch_pick_ = static_cast<int>(i);
+    }
+  }
   auto find = [&](const std::string& name) {
     for (std::size_t i = 0; i < presets_.size(); ++i)
       if (presets_[i].name == name) return static_cast<int>(i);
@@ -2971,10 +2999,46 @@ void App::draw_provider_pick() {
   }
 }
 
+// Start screen, next to the detector: fixed for a session too.
+void App::draw_pitch_pick() {
+  if (!args_.keypoints_path.empty()) {
+    ImGui::Text("%s (--keypoints)", std::filesystem::path(args_.keypoints_path).filename().string().c_str());
+    return;
+  }
+  constexpr const char* kNone = "none (manual calibration)";
+  const char* shown = pitch_pick_ >= 0 ? pitch_presets_[pitch_pick_].name.c_str() : kNone;
+  ImGui::SetNextItemWidth(-1);
+  if (!ImGui::BeginCombo("##pitchmodel", shown)) return;
+  auto save = [](const std::string& name) {
+    std::error_code ec;
+    std::filesystem::create_directories("profiles", ec);
+    std::ofstream(kPitchPick) << name;
+  };
+  if (ImGui::Selectable(kNone, pitch_pick_ < 0)) {
+    pitch_pick_ = -1;
+    save("none");
+  }
+  for (std::size_t i = 0; i < pitch_presets_.size(); ++i) {
+    ImGui::BeginDisabled(!pitch_ok_[i]);
+    const std::string item = pitch_presets_[i].name + (pitch_ok_[i] ? "" : "  (file missing)");
+    if (ImGui::Selectable(item.c_str(), pitch_pick_ == static_cast<int>(i))) {
+      pitch_pick_ = static_cast<int>(i);
+      save(pitch_presets_[i].name);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("%s\n%s", pitch_presets_[i].file.c_str(), pitch_presets_[i].note.c_str());
+  }
+  ImGui::EndCombo();
+}
+
 std::unique_ptr<PitchModel> App::make_pitch() {
-  if (args_.keypoints_path.empty()) return nullptr;
+  const std::string path =
+      !args_.keypoints_path.empty() ? args_.keypoints_path
+                                    : pitch_pick_ >= 0 ? pitch_presets_[pitch_pick_].file : std::string();
+  if (path.empty()) return nullptr;
   std::string error;
-  auto model = make_pitch_model(args_.keypoints_path, error);
+  auto model = make_pitch_model(path, error);
   if (!model) log_line("pitch model unavailable (" + error + "); template homography");
   return model;
 }
@@ -3084,11 +3148,19 @@ void App::track_target() {
 // against a number on screen. False when the field has none.
 bool App::live_value(const char* key, char* buf, int n) const {
   auto is = [&](const char* k) { return std::strcmp(key, k) == 0; };
-  if (is("h_max_rms_m")) return std::snprintf(buf, n, "now %.2f", last_reproj_m_) > 0;
+  // The newest keypoint fit, the one this threshold judges, and what became of it.
+  if (is("h_max_rms_m"))
+    return std::snprintf(buf, n, "now %.2f %s, %u kp%s", last_cand_rms_m_,
+                         fit_reject_name(static_cast<FitReject>(
+                             last_pitch_reject_ < kFitRejectCount ? last_pitch_reject_ : 0)),
+                         static_cast<unsigned>(last_cand_kp_n_), last_cand_camera_ ? ", camera fit" : "") > 0;
+  if (is("kp_min_camera"))
+    return std::snprintf(buf, n, "now %u kp%s", static_cast<unsigned>(last_cand_kp_n_),
+                         last_cand_camera_ ? ", camera fit" : "") > 0;
   if (is("h_holdover")) return std::snprintf(buf, n, "age %u", static_cast<unsigned>(last_pitch_age_)) > 0;
   if (is("gmc_max_cost"))
     return std::snprintf(buf, n, "now %.1f%s", last_gmc_cost_, last_gmc_ok_ ? "" : " lost") > 0;
-  if (is("line_min_support")) return std::snprintf(buf, n, "now %.2f", last_line_support_) > 0;
+  if (is("line_min_support") || is("line_min_support_few")) return std::snprintf(buf, n, "now %.2f", last_line_support_) > 0;
   if (is("green_margin") || is("green_min") || is("scene_wide_frac") || is("scene_close_frac"))
     return std::snprintf(buf, n, "grass %.2f %s", last_green_frac_,
                          last_scene_ == 1 ? "wide" : last_scene_ == 2 ? "close" : "other") > 0;
@@ -3253,9 +3325,13 @@ void App::draw_match() {
       if (t.id == pick_id_[s]) cur = t.name.c_str();
     ImGui::SetNextItemWidth(200.f);
     if (ImGui::BeginCombo(s == 0 ? "home" : "away", cur)) {
-      for (const auto& t : teams) {
+      // Ids by index: a list can repeat a team, or two teams a name.
+      for (std::size_t i = 0; i < teams.size(); ++i) {
+        const auto& t = teams[i];
         if (!contains_ci(t.name, team_filter_[s]) && !contains_ci(t.code, team_filter_[s])) continue;
+        ImGui::PushID(static_cast<int>(i));
         if (ImGui::Selectable((t.code + "  " + t.name).c_str(), t.id == pick_id_[s])) pick_id_[s] = t.id;
+        ImGui::PopID();
       }
       ImGui::EndCombo();
     }
@@ -3383,7 +3459,10 @@ void App::draw_match() {
         for (int i = 0; i < t.n; ++i) {
           const PlayerInfo& p = t.squad[i];
           const bool playing = !match_.lineup_ok || (p.starter && p.subbed != 1) || p.subbed == 2;
-          if (playing && ImGui::Selectable(p.name, who == i)) who = i;
+          if (!playing) continue;
+          ImGui::PushID(i);  // a squad can list a name twice
+          if (ImGui::Selectable(p.name, who == i)) who = i;
+          ImGui::PopID();
         }
         ImGui::EndCombo();
       }
@@ -3402,7 +3481,9 @@ void App::draw_match() {
             const PlayerInfo& p = t.squad[i];
             const bool playing = (p.starter && p.subbed != 1) || p.subbed == 2;
             if (playing != on_pitch) continue;
+            ImGui::PushID(i);
             if (ImGui::Selectable(p.name, idx == i)) idx = i;
+            ImGui::PopID();
           }
           ImGui::EndCombo();
         }
@@ -3875,6 +3956,10 @@ void App::draw_start_card() {
   ImGui::SameLine(110.f * dpi_);
   draw_detector_pick();
   ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("Pitch model");
+  ImGui::SameLine(110.f * dpi_);
+  draw_pitch_pick();
+  ImGui::AlignTextToFramePadding();
   ImGui::TextUnformatted("Data");
   ImGui::SameLine(110.f * dpi_);
   draw_provider_pick();
@@ -4258,7 +4343,9 @@ void App::draw_control() {
       ImGui::Text("%s   last fit: %s",
                   last_pitch_valid_ ? (last_pitch_manual_ ? "manual" : "keypoints") : "not calibrated",
                   fit_reject_name(static_cast<FitReject>(last_pitch_reject_ < kFitRejectCount ? last_pitch_reject_ : 0)));
-      ImGui::Text("fit error %.2f m   age %u   motion %.1f%s   lines %.2f", last_reproj_m_,
+      ImGui::Text("last fit error %.2f m   kept fit %.2f m   %u keypoints%s", last_cand_rms_m_, last_reproj_m_,
+                  static_cast<unsigned>(last_cand_kp_n_), last_cand_camera_ ? ", camera fit" : "");
+      ImGui::Text("age %u   motion %.1f%s   lines %.2f",
                   static_cast<unsigned>(last_pitch_age_), last_gmc_cost_, last_gmc_ok_ ? "" : " (lost)",
                   last_line_support_);
       ImGui::TextDisabled("Thresholds are in the Tuning tab.");
@@ -4323,6 +4410,7 @@ void App::draw_control() {
       ImGui::EndListBox();
     }
     draw_detector_pick();
+    draw_pitch_pick();
     if (ImGui::Button("Start capture") && start_overlay_capture()) {
       status_ = "capturing " + std::to_string(reinterpret_cast<std::uintptr_t>(selected_));
     }
@@ -4391,11 +4479,6 @@ int App::run() {
     tray_ok_ = tray_add(control_hwnd_);
     std::ifstream in("profiles/window.txt");
     std::getline(in, last_window_title_);
-    if (args_.keypoints_path.empty()) {
-      std::error_code ec;
-      constexpr const char* kKeypoints = "third_party/models/football-pitch-detection.onnx";
-      if (std::filesystem::is_regular_file(kKeypoints, ec)) args_.keypoints_path = kKeypoints;
-    }
     show_diag_ = false;
   } else {
     ShowWindow(control_hwnd_, SW_SHOW);

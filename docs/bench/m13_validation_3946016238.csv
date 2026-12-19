@@ -1,0 +1,9 @@
+team,metric,vision,provider
+MCI,passes,977,764
+MCI,pass_pct,62.2,92.5
+MCI,possession_pct,53.3,80.0
+MCI,shots,21,24
+HUL,passes,839,180
+HUL,pass_pct,58.0,62.8
+HUL,possession_pct,46.7,20.0
+HUL,shots,17,6
