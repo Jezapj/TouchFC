@@ -66,6 +66,11 @@
   ],
   "pitch_models": [
     {
+      "name": "TouchFC pitch v4 (RF-DETR keypoint)",
+      "file": "third_party/models/rfdetr_kp_pitch_v4.onnx",
+      "note": "Own model: RF-DETR Keypoint Preview (Apache 2.0) on ifap football_field_detection plus roboflow-jvuqo football-field-detection broadcast frames (both CC BY 4.0, see the dataset's CREDITS.txt), zoom/rotate/goal copies and pair-aware flips, 576 px, trained with scripts/train_pitch.py. Slider: keypoint confidence (RF-DETR)"
+    },
+    {
       "name": "TouchFC pitch v3 (RF-DETR keypoint)",
       "file": "third_party/models/rfdetr_kp_pitch_v3.onnx",
       "note": "Own model: RF-DETR Keypoint Preview (Apache 2.0) on ifap football_field_detection (CC BY 4.0) plus zoom/rotate copies and pair-aware flips, 576 px, trained with scripts/train_pitch.py. Slider: keypoint confidence (RF-DETR)"

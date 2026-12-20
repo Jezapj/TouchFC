@@ -284,6 +284,7 @@ class App {
   // M18 match flow: pop-ups, goal banner, flames, dead-ball panels, replay log.
   void pump_flow();
   void draw_heat(float cw, float ch);
+  void draw_map_spinner(ImDrawList* dl, ImVec2 c, float r);
   void draw_news(float cw);
   void draw_dead_panel(float cw, float ch);
   void draw_lineup(float w);
@@ -378,6 +379,12 @@ class App {
   float mm_bx_ = 0.f;
   float mm_by_ = 0.f;
   std::uint8_t minimap_dead_mode_ = 0;
+  std::uint8_t minimap_uncal_mode_ = 0;
+  float minimap_speed_ = 5.f;
+  // Smoothed territory heat (team A's share), eased toward last_pc_ds_.
+  std::array<float, 160> mm_heat_{};
+  bool mm_heat_ok_ = false;
+  TimeNs mm_heat_t_ = 0;
   std::FILE* pitch_dump_ = nullptr;
   int calib_pick_ = 0;
   bool sent_anchor_[32]{};
@@ -888,9 +895,28 @@ void App::draw_view() {
     }
     layout_panels(ox, oy, scale, cw, ch);
     draw_heat(cw, ch);  // on the background list, under every panel
-    if (pipe_) minimap_dead_mode_ = pipe_->config().load().minimap_dead_mode;
+    if (pipe_) {
+      const Config mc = pipe_->config().load();
+      minimap_dead_mode_ = mc.minimap_dead_mode;
+      minimap_uncal_mode_ = mc.minimap_uncal_mode;
+      minimap_speed_ = std::clamp(static_cast<float>(mc.minimap_speed), 1.f, 20.f);
+    }
     const bool dead = last_play_dead_ != 0;
-    if (!(dead && minimap_dead_mode_ == static_cast<std::uint8_t>(MinimapDeadMode::Hide))) {
+    const bool uncal = !dead && !mm_valid_;
+    // Territory heat eases toward T3's grid (10 Hz) so it drifts, not jumps.
+    {
+      const TimeNs tnow = now_ns();
+      const float hdt = mm_heat_t_ ? std::min(0.25f, static_cast<float>(tnow - mm_heat_t_) * 1e-9f) : 0.f;
+      mm_heat_t_ = tnow;
+      if (!dead && last_pitch_valid_ && last_pc_valid_) {
+        const float k = mm_heat_ok_ ? 1.f - std::exp(-hdt * minimap_speed_ / 4.f) : 1.f;
+        for (std::size_t i = 0; i < mm_heat_.size(); ++i)
+          mm_heat_[i] += k * (static_cast<float>(last_pc_ds_[i]) / 255.f - mm_heat_[i]);
+        mm_heat_ok_ = true;
+      }
+    }
+    if (!(dead && minimap_dead_mode_ == static_cast<std::uint8_t>(MinimapDeadMode::Hide)) &&
+        !(uncal && minimap_uncal_mode_ == static_cast<std::uint8_t>(MinimapUncalMode::Hide))) {
       // 105:68, scales with the window, clipped so nothing lands outside it.
       // Dead ball + Freeze: the last in-play positions, dimmed.
       const float pad = 8.f;
@@ -903,14 +929,40 @@ void App::draw_view() {
       const int map_v0 = dl->VtxBuffer.Size;
       dl->PushClipRect(ImVec2(mx, my), ImVec2(mx + mw, my + mh), true);
       dl->AddRectFilled(ImVec2(mx, my), ImVec2(mx + mw, my + mh), IM_COL32(12, 48, 18, 180));
-      if (!dead && last_pitch_valid_ && last_pc_valid_) {
-        for (int j = 0; j < 10; ++j) {
-          for (int i = 0; i < 16; ++i) {
-            const int p = last_pc_ds_[static_cast<std::uint32_t>((9 - j) * 16 + i)];
-            const ImU32 col = IM_COL32(200 - p * 160 / 255, 40, 40 + p * 180 / 255, 110);
-            dl->AddRectFilled(ImVec2(ix + i * iw / 16.f, iy + j * ih / 10.f),
-                              ImVec2(ix + (i + 1) * iw / 16.f, iy + (j + 1) * ih / 10.f), col);
+      if (!dead && last_pitch_valid_ && mm_heat_ok_) {
+        // Heat map: the 16x10 grid sampled bilinearly (cell centres) on a
+        // lattice three times finer, Gouraud-shaded. Each team's ground in
+        // its kit colour, fading to the grass where control is shared.
+        auto heat = [&](float u, float v) {  // u 0..16, v 0..10, screen rows top down
+          const float fx = std::clamp(u - 0.5f, 0.f, 15.f), fy = std::clamp(v - 0.5f, 0.f, 9.f);
+          const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
+          const int x1 = std::min(x0 + 1, 15), y1 = std::min(y0 + 1, 9);
+          const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+          auto g = [&](int i, int j) { return mm_heat_[static_cast<std::size_t>((9 - j) * 16 + i)]; };
+          const float top = g(x0, y0) + (g(x1, y0) - g(x0, y0)) * tx;
+          const float bot = g(x0, y1) + (g(x1, y1) - g(x0, y1)) * tx;
+          return top + (bot - top) * ty;
+        };
+        const ImU32 ka = kit_color(0), kb = kit_color(1);
+        auto col = [&](float p) {  // p: team A's share
+          const float d = std::min(1.f, std::fabs(p - 0.5f) * 2.f);
+          const float a = d * d * (3.f - 2.f * d) * 170.f;  // smoothstep
+          return ((p >= 0.5f ? ka : kb) & ~IM_COL32_A_MASK) | (static_cast<ImU32>(a) << IM_COL32_A_SHIFT);
+        };
+        constexpr int kSub = 3, kNx = 16 * kSub, kNy = 10 * kSub;
+        ImU32 row0[kNx + 1], row1[kNx + 1];
+        for (int i = 0; i <= kNx; ++i) row0[i] = col(heat(static_cast<float>(i) / kSub, 0.f));
+        for (int j = 0; j < kNy; ++j) {
+          for (int i = 0; i <= kNx; ++i)
+            row1[i] = col(heat(static_cast<float>(i) / kSub, static_cast<float>(j + 1) / kSub));
+          const float y0 = iy + static_cast<float>(j) * ih / kNy, y1 = iy + static_cast<float>(j + 1) * ih / kNy;
+          for (int i = 0; i < kNx; ++i) {
+            if (((row0[i] | row0[i + 1] | row1[i] | row1[i + 1]) & IM_COL32_A_MASK) == 0) continue;
+            dl->AddRectFilledMultiColor(ImVec2(ix + static_cast<float>(i) * iw / kNx, y0),
+                                        ImVec2(ix + static_cast<float>(i + 1) * iw / kNx, y1), row0[i], row0[i + 1],
+                                        row1[i + 1], row1[i]);
           }
+          std::memcpy(row0, row1, sizeof(row0));
         }
       }
       auto map = [&](float px, float py) {
@@ -920,10 +972,15 @@ void App::draw_view() {
                        IM_COL32(220, 220, 220, 150), 1.f);
       const ImU32 dim = dead ? 0x60FFFFFFu : 0xFFFFFFFFu;  // alpha mask
       if (mm_valid_) {
-        for (std::uint32_t i = 0; i < mm_n_; ++i) dl->AddCircleFilled(map(mm_x_[i], mm_y_[i]), 3.f, mm_col_[i] & dim);
+        for (std::uint32_t i = 0; i < mm_n_; ++i) {  // dark rim: a dot stays visible on its own team's heat
+          const ImVec2 c = map(mm_x_[i], mm_y_[i]);
+          dl->AddCircleFilled(c, 4.f, IM_COL32(10, 14, 12, 200) & dim);
+          dl->AddCircleFilled(c, 3.f, mm_col_[i] & dim);
+        }
         if (mm_ball_) dl->AddCircleFilled(map(mm_bx_, mm_by_), 4.f, IM_COL32(255, 255, 255, 255) & dim);
       }
-      const char* msg = dead ? "paused" : mm_valid_ ? nullptr : "not calibrated";
+      if (uncal) draw_map_spinner(dl, ImVec2(mx + 0.5f * mw, my + 0.5f * mh), 0.24f * mh);
+      const char* msg = !dead ? nullptr : pipe_ && pipe_->stats_paused.load(std::memory_order_relaxed) ? "half time" : "paused";
       if (msg) {
         const ImVec2 sz = ImGui::CalcTextSize(msg);
         dl->AddText(ImVec2(mx + 0.5f * (mw - sz.x), my + 0.5f * (mh - sz.y)), IM_COL32(255, 255, 255, 230), msg);
@@ -1757,6 +1814,32 @@ void App::card_chips(int side, bool same_line) {
 // Pixel flames along the bottom edge, in the attacking team's colour, that
 // grow as the team in possession nears the other goal: nothing before the
 // attacking half, full height in the box.
+// No pitch fit yet: the app icon (green tile, white ball) in the minimap,
+// the ball turning like a loading wheel: an eased turn, then a short stop.
+void App::draw_map_spinner(ImDrawList* dl, ImVec2 c, float r) {
+  constexpr float kPi = 3.14159265f;
+  const double t = static_cast<double>(now_ns()) * 1e-9;
+  constexpr double kSpin = 0.9, kStop = 0.45;
+  const float ph = static_cast<float>(std::fmod(t, kSpin + kStop) / kSpin);
+  const float e = ph >= 1.f ? 1.f : ph < 0.5f ? 4.f * ph * ph * ph : 1.f - 4.f * (1.f - ph) * (1.f - ph) * (1.f - ph);
+  const float rot = 2.f * kPi * e - 0.5f * kPi;
+  const float tile = 1.25f * r;
+  dl->AddRectFilled(ImVec2(c.x - tile, c.y - tile), ImVec2(c.x + tile, c.y + tile), IM_COL32(31, 157, 85, 235),
+                    0.4f * tile);
+  dl->AddCircleFilled(c, r, IM_COL32(250, 250, 250, 255), 40);
+  const ImU32 dark = IM_COL32(24, 28, 34, 255);
+  ImVec2 pent[5], outer[5];
+  for (int k = 0; k < 5; ++k) {
+    const float a = rot + static_cast<float>(k) * 2.f * kPi / 5.f;
+    pent[k] = ImVec2(c.x + 0.34f * r * std::cos(a), c.y + 0.34f * r * std::sin(a));
+    outer[k] = ImVec2(c.x + 0.8f * r * std::cos(a), c.y + 0.8f * r * std::sin(a));
+  }
+  for (int k = 0; k < 5; ++k) dl->AddLine(pent[k], outer[k], dark, std::max(1.f, 0.07f * r));
+  dl->AddConvexPolyFilled(pent, 5, dark);
+  for (int k = 0; k < 5; ++k) dl->AddCircleFilled(outer[k], 0.18f * r, dark, 16);
+  dl->AddCircle(c, r, IM_COL32(24, 28, 34, 120), 40, std::max(1.f, 0.05f * r));
+}
+
 void App::draw_heat(float cw, float ch) {
   const TimeNs now = now_ns();
   const float dt = heat_t_ ? std::min(0.1f, static_cast<float>(now - heat_t_) * 1e-9f) : 0.f;
@@ -3082,6 +3165,7 @@ bool App::start_overlay_capture() {
   seen_goal_n_ = 0;
   banner_goal_ = -1;
   heat_ = 0.f;
+  mm_heat_ok_ = false;
   dead_panel_ = -1;
   replay_clip_ = -1;
   set_menu(true);  // the menu stays up after the start; Alt+T hides it
@@ -3611,7 +3695,7 @@ void App::draw_match_controls() {
     return 4;
   };
   const ImVec4 green(0.16f, 0.72f, 0.42f, 1.f), dark(0.03f, 0.08f, 0.05f, 1.f);
-  const float hw = (avail - 2.f * st.ItemSpacing.x) * 0.25f;
+  const float hw = (avail - 3.f * st.ItemSpacing.x) * 0.2f;
   for (int h = 1; h <= 2; ++h) {
     if (h == 2) ImGui::SameLine();
     const int n = lit(half == h, green, dark);
@@ -3625,6 +3709,24 @@ void App::draw_match_controls() {
     ImGui::PopStyleColor(n);
   }
   ImGui::SetItemTooltip("The half being played. Changing it swaps which way each team attacks. Found by itself at the break.");
+  ImGui::SameLine();
+  {
+    // Half time: stats pause (half time analysis replays stay out) and the
+    // 2nd half is set; they resume here, or once the 2nd half clock runs.
+    const bool paused = pipe_->stats_paused.load(std::memory_order_relaxed);
+    const int n = lit(paused, ImVec4(0.95f, 0.66f, 0.18f, 1.f), dark);
+    if (ImGui::Button(paused ? "Resume stats" : "Half time", ImVec2(hw, 0))) {
+      UiCommand c;
+      c.type = CmdType::HalfTime;
+      c.u8a = paused ? 0 : 1;
+      push_cmd(c);
+      toast(paused ? "Stats running again." : "Half time: stats paused until the second half clock runs.");
+    }
+    ImGui::PopStyleColor(n);
+    ImGui::SetItemTooltip(paused ? "Stats are paused for half time. Click to start reading them again now."
+                                 : "Pauses stats so half time replays are not counted, and sets the 2nd half. "
+                                   "They start again when the clock runs past 45 minutes, or when you click Resume.");
+  }
   ImGui::SameLine();
   const bool showing = big_replay_ || big_wait_;
   const int n = lit(!showing, green, dark);
@@ -4105,10 +4207,20 @@ void App::draw_live_card() {
       changed |= ImGui::Checkbox("Mini replay", &mini);
       ImGui::SameLine();
       changed |= ImGui::Checkbox("Hide map when paused", &hide_map);
+      bool hide_uncal = cfg.minimap_uncal_mode == static_cast<std::uint8_t>(MinimapUncalMode::Hide);
+      changed |= ImGui::Checkbox("Hide map until calibrated", &hide_uncal);
+      ImGui::SetItemTooltip("Off: the minimap shows the TouchFC logo spinning while the pitch is being found. On: no minimap until then.");
+      ImGui::SameLine();
+      int speed = cfg.minimap_speed;
+      ImGui::SetNextItemWidth(-1);
+      changed |= ImGui::SliderInt("##mapspeed", &speed, 1, 20, "map heat speed %d");
+      ImGui::SetItemTooltip("How fast the minimap's territory heat follows play. Low: slow, smooth drift. High: reacts at once.");
       if (changed) {
         cfg.show_boxes = boxes ? 1 : 0;
         cfg.mini_replay = mini ? 1 : 0;
         cfg.minimap_dead_mode = static_cast<std::uint8_t>(hide_map ? MinimapDeadMode::Hide : MinimapDeadMode::Freeze);
+        cfg.minimap_uncal_mode = static_cast<std::uint8_t>(hide_uncal ? MinimapUncalMode::Hide : MinimapUncalMode::Logo);
+        cfg.minimap_speed = static_cast<std::uint8_t>(std::clamp(speed, 1, 20));
         ++cfg.version;
         pipe_->config().store(cfg);
       }

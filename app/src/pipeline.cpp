@@ -591,6 +591,7 @@ void Pipeline::assign_teams(FrameSlot& slot, const Config& cfg) {
       t.team_lock = true;
     }
   }
+  assign_keepers(slot, cfg);
   Mem next[64]{};
   int next_n = 0;
   for (const auto& t : tracker_.tracks) {
@@ -677,6 +678,39 @@ void Pipeline::assign_teams(FrameSlot& slot, const Config& cfg) {
   }
   auto_attack_dir(slot, cfg);
   update_possession(slot);
+}
+
+// Keepers go by the goal they guard once the attack direction is known: the
+// detector's goalkeeper class, or a player box in a third colour standing
+// deepest in a penalty area (kept as a keeper for the rest of its track).
+void Pipeline::assign_keepers(const FrameSlot& slot, const Config& cfg) {
+  if (!slot.pitch_valid || !(dir_manual_ || dir_found.load(std::memory_order_relaxed))) return;
+  const int dir = attack_dir.load(std::memory_order_relaxed);
+  int deep[2] = {-1, -1};  // deepest player box at the -x and +x ends
+  for (std::uint32_t i = 0; i < slot.det_count; ++i) {
+    if (slot.dets[i].class_id > 1 || !slot.pitch_ok[i]) continue;
+    const float x = slot.pitch_x[i];
+    const int end = x > 0.f ? 1 : 0;
+    if (deep[end] < 0 || (end ? x > slot.pitch_x[deep[end]] : x < slot.pitch_x[deep[end]])) deep[end] = static_cast<int>(i);
+  }
+  for (std::uint32_t i = 0; i < slot.det_count; ++i) {
+    const Detection& d = slot.dets[i];
+    if (d.track_id == 0 || d.class_id > 1 || !slot.pitch_ok[i]) continue;
+    Track* t = nullptr;
+    for (auto& tr : tracker_.tracks)
+      if (tr.id == d.track_id) t = &tr;
+    if (!t) continue;
+    const float x = slot.pitch_x[i], y = slot.pitch_y[i];
+    if (!t->keeper && d.class_id == 0 && seed_ok_[0] && seed_ok_[1] && t->lab_n >= 3) {
+      const float kit_d = std::fmin(lab_dist(t->lab, seed_[0]), lab_dist(t->lab, seed_[1]));
+      t->keeper = looks_like_keeper(x, y, kit_d, cfg.team_max_dist, deep[x > 0.f ? 1 : 0] == static_cast<int>(i));
+    }
+    if (d.class_id != 1 && !t->keeper) continue;
+    const int team = keeper_team(x, dir);
+    if (team == 0) continue;
+    t->team = static_cast<std::uint8_t>(team);
+    t->team_lock = true;
+  }
 }
 
 // Kits from the shirts on screen (wide shots in play, so not the bench or a
@@ -1271,8 +1305,29 @@ void Pipeline::update_play(FrameSlot& slot, const Config& cfg) {
   play_t_s_ = static_cast<float>(t_gate - t_gate0_) * 1e-9f;
   slot.play_t_s = play_t_s_;
   vid_lag_s_ = play_t_s_ - slot.vid_t_s;
-  if (play_.update(t_gate, avail, dead, cfg.dead_enter_ms, cfg.live_enter_ms)) {
-    play_dead_ = play_.state() == PlayState::Dead;
+  // Half time button: stats stay off until resumed, or until the second half
+  // is seen on the clock: ticking past 45' after it stood still (the break)
+  // or after it came back below where it would have run on to (the local
+  // clock keeps running while the scorebug is off screen).
+  if (stats_paused_ && match_.clock_ms >= 0) {
+    const std::int32_t c = match_.clock_ms;
+    if (c != pause_last_clock_) pause_clock_change_t_ = play_t_s_;
+    else if (play_t_s_ - pause_clock_change_t_ >= 5.f) pause_clock_stopped_ = true;
+    const bool ticking = pause_last_clock_ >= 0 && c > pause_last_clock_;
+    const float ran_on = static_cast<float>(pause_clock_ms_) + (play_t_s_ - pause_t_s_) * 1000.f;
+    const bool restarted =
+        pause_clock_ms_ < 0 || pause_clock_stopped_ || static_cast<float>(c) < ran_on - 30000.f;
+    pause_last_clock_ = c;
+    if (c > 45 * 60000 && ticking && restarted) {
+      stats_paused_ = false;
+      stats_paused.store(false, std::memory_order_relaxed);
+      log_line("half time pause over: the second half clock is running");
+    }
+  }
+  play_.update(t_gate, avail, dead, cfg.dead_enter_ms, cfg.live_enter_ms);
+  const bool dead_now = play_.state() == PlayState::Dead || stats_paused_;
+  if (dead_now != play_dead_) {
+    play_dead_ = dead_now;
     if (poss_t0_ == 0) poss_t0_ = now;
     if (play_dead_) {
       // A kicked ball that goes dead is an incomplete pass, or a shot.
@@ -1568,6 +1623,16 @@ void Pipeline::run_t3() {
         if (manual_roi_[2] <= 0) roi_finder_.reset();
       } else if (command.type == CmdType::SetHalf && (command.u8a == 1 || command.u8a == 2)) {
         set_half(command.u8a == 2);
+      } else if (command.type == CmdType::HalfTime) {
+        stats_paused_ = command.u8a != 0;
+        pause_clock_ms_ = match_.clock_ms;
+        pause_t_s_ = play_t_s_;
+        pause_last_clock_ = match_.clock_ms;
+        pause_clock_change_t_ = play_t_s_;
+        pause_clock_stopped_ = false;
+        stats_paused.store(stats_paused_, std::memory_order_relaxed);
+        if (stats_paused_) set_half(true);
+        log_line(stats_paused_ ? "half time: stats paused, second half set" : "half time pause ended by the user");
       } else if (command.type == CmdType::TestReplay) {
         request_clip(play_t_s_ - kClipAfterS, nullptr, 2);
       } else if (command.type == CmdType::SetAnchor) {

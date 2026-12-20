@@ -1173,6 +1173,22 @@ TEST_CASE("team colour follows the seed and survives a gap") {
   REQUIRE(inherit_team(lost, 1, 12.f, 3.f, blue, 1500) == 0);
 }
 
+TEST_CASE("a keeper's team comes from the goal it guards") {
+  // Team 1 attacks +x: its keeper is at -x.
+  REQUIRE(keeper_team(-48.f, 1) == 1);
+  REQUIRE(keeper_team(48.f, 1) == 2);
+  REQUIRE(keeper_team(-48.f, -1) == 2);
+  REQUIRE(keeper_team(48.f, -1) == 1);
+  REQUIRE(keeper_team(-25.f, 1) == 1);  // a sweeper keeper off his line
+  REQUIRE(keeper_team(5.f, 1) == 0);    // no keeper stands near halfway
+  // A player box: third colour, deepest, inside the box.
+  REQUIRE(looks_like_keeper(-49.f, 3.f, 30.f, 45.f, true));
+  REQUIRE_FALSE(looks_like_keeper(-49.f, 3.f, 30.f, 45.f, false));  // someone deeper
+  REQUIRE_FALSE(looks_like_keeper(-49.f, 3.f, 8.f, 45.f, true));    // wears a team kit
+  REQUIRE_FALSE(looks_like_keeper(-30.f, 3.f, 30.f, 45.f, true));   // outside the area
+  REQUIRE_FALSE(looks_like_keeper(-49.f, 28.f, 30.f, 45.f, true));  // out wide
+}
+
 TEST_CASE("possession closes a spell and spadl uses the spec columns") {
   Possession s;
   const PossOut start = step_possession(s, true, 0.f, 0.f, 4, 1, 1.f, 1.5f, 1000000000LL, 0);

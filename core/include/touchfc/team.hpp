@@ -245,6 +245,23 @@ struct LostLabel {
 };
 
 // Team of a lost label that is close on the pitch and in colour, or 0.
+// A goalkeeper's team from the end it stands at, not its shirt: a keeper's
+// third colour lands on whichever kit is nearer, and a keeper on the wrong
+// team turns a back-pass into the other side's shot or key pass. attack_dir:
+// +1 when team 1 attacks +x (so team 1's keeper is at -x). 0 when nearer
+// halfway than 35 m from goal, where no keeper stands.
+inline int keeper_team(float x, int attack_dir) noexcept {
+  if (x > -17.5f && x < 17.5f) return 0;
+  return (x > 0.f) == (attack_dir >= 0) ? 2 : 1;
+}
+
+// A box the detector called a player that is most likely a keeper: a shirt
+// far from both kits (kit_d, Lab distance to the nearer), inside a penalty
+// area, and the deepest box at that end of the pitch.
+inline bool looks_like_keeper(float x, float y, float kit_d, float team_max_dist, bool deepest) noexcept {
+  return deepest && kit_d > 0.45f * team_max_dist && (x > 36.f || x < -36.f) && y > -20.16f && y < 20.16f;
+}
+
 inline int inherit_team(const LostLabel* lost, int n, float x, float y, Lab lab, std::int64_t now_ns,
                         float radius_m = 8.f, float max_dist = 28.f,
                         std::int64_t window_ns = 2000000000LL) noexcept {

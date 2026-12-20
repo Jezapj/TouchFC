@@ -21,6 +21,7 @@ struct Track {
   std::uint32_t misses = 0;
   bool confirmed = false;
   bool team_lock = false;
+  bool keeper = false;  // taken as a goalkeeper: team from the goal it guards (keeper_team)
   std::uint8_t team = 0;
   std::uint16_t lab_n = 0;  // torso samples in lab (kept through missed frames, unlike hits)
   Lab lab{};

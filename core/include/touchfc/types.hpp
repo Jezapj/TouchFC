@@ -108,7 +108,8 @@ enum class CmdType : std::uint8_t {
   TestReplay,      // mini replay of the last 5.5 s
   SwapTeams,       // A <-> B: seeds, tracks, stats and attack direction
   AutoTeams,       // forget clicks; find kits and direction again
-  SetHalf          // u8a = 1 or 2: the half being played (2 swaps ends)
+  SetHalf,         // u8a = 1 or 2: the half being played (2 swaps ends)
+  HalfTime         // u8a = 1: pause stats and go to the 2nd half; 0: resume stats
 };
 
 struct UiCommand {
@@ -240,7 +241,9 @@ struct Config {
   std::uint8_t pass_leniency_pct = 70;  // contested receptions count as completed passes (EventParams::pass_leniency)
   std::uint8_t kp_min_camera = 3;  // fewest keypoints for a fit with the camera's known position (2 to 4; 5 off)
   std::uint8_t kp_close = 1;       // keypoint model on close shots too, not only wide ones
-  std::uint8_t pad_end[4]{};     // explicit: no implicit padding (SeqLock copies the bytes)
+  std::uint8_t minimap_uncal_mode = 0;  // MinimapUncalMode
+  std::uint8_t minimap_speed = 5;       // minimap heat eases with a time constant of 4 / speed s
+  std::uint8_t pad_end[2]{};     // explicit: no implicit padding (SeqLock copies the bytes)
 };
 
 // Config.layers: overlay pieces the user can switch off.
@@ -260,6 +263,7 @@ enum Layer : std::uint32_t {
 };
 
 enum class MinimapDeadMode : std::uint8_t { Freeze = 0, Hide = 1 };
+enum class MinimapUncalMode : std::uint8_t { Logo = 0, Hide = 1 };
 enum class PanelSide : std::uint8_t { Auto = 0, Left = 1, Right = 2 };
 
 static_assert(std::is_trivially_copyable_v<Config>);

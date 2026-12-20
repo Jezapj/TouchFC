@@ -142,6 +142,8 @@ inline constexpr CfgField kConfigFields[] = {
     TOUCHFC_CFG(flip_hold_ms, Overlay, "flip hold ms", 100, 10000, "After a flip, a panel stays put at least this long."),
     TOUCHFC_CFG(flip_react_ms, Overlay, "flip react ms", 0, 2000, "A panel must be in the way this long before it moves."),
     TOUCHFC_CFG(minimap_dead_mode, Overlay, "dead ball minimap (freeze/hide)", 0, 1, "On a dead ball the minimap freezes (0) or hides (1)."),
+    TOUCHFC_CFG(minimap_uncal_mode, Overlay, "uncalibrated minimap (logo/hide)", 0, 1, "With no pitch fit the minimap shows the TouchFC logo spinning like a loading wheel (0) or hides (1)."),
+    TOUCHFC_CFG(minimap_speed, Overlay, "minimap heat update speed", 1, 20, "How fast the minimap's territory heat follows the players. Lower drifts slowly and smoothly; higher reacts at once."),
     TOUCHFC_CFG(mini_replay, Overlay, "mini replay", 0, 1, "Show mini replays of key moments."),
     TOUCHFC_CFG(replay_budget_pct, Overlay, "mini replay budget % (0 off)", 0, 100, "Mini replays pause when this % of frames are late or dropped. 0: never pause."),
     TOUCHFC_CFG(replay_fps, Overlay, "mini replay frames a second", 10, 50, "Frames kept per second for mini replays. More is smoother; each frame costs a thumbnail on the present thread. Capped by the source rate."),

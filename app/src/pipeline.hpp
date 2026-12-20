@@ -98,6 +98,7 @@ class Pipeline {
   BlockingSpsc<FeedItem, 16>& feed() noexcept { return feed_; }
   std::atomic<std::uint8_t> dir_by_user{0};  // attack direction picked in the menu
   std::atomic<std::uint8_t> half{1};         // 1 or 2, found at the break or set in the menu
+  std::atomic<bool> stats_paused{false};      // the half time button: stats off until resumed or the clock passes 45'
   std::atomic<std::int64_t> thumb_ns{0};          // EMA of the thumbnail cost on T1
   std::atomic<bool> replay_over_budget{false};    // set once; the mini replay stays off
   void check_replay_budget();                      // present thread, once per presented frame
@@ -182,6 +183,7 @@ class Pipeline {
   std::atomic<bool> ocr_again_{false};
   ScoreWatch score_watch_{};
   void set_half(bool second);
+  void assign_keepers(const FrameSlot& slot, const Config& cfg);
   std::uint32_t score_ref_seq_ = 0;
   std::atomic<std::uint8_t> score_px_[2]{};
   std::atomic<std::int64_t> video_ns_{0};
@@ -205,6 +207,12 @@ class Pipeline {
   void log_event(const Event& e) noexcept;
   PlayGate play_{};
   bool play_dead_ = false;
+  bool stats_paused_ = false;     // half time button: play counts as dead
+  std::int32_t pause_clock_ms_ = -1;  // scorebug clock when paused
+  float pause_t_s_ = 0.f;              // play clock when paused
+  std::int32_t pause_last_clock_ = -1;  // last clock seen while paused
+  float pause_clock_change_t_ = 0.f;   // ... when it last changed
+  bool pause_clock_stopped_ = false;   // the clock stood still while paused (the break)
   std::int64_t dead_start_ns_ = 0;
   void set_anchor(const UiCommand& command);
   PitchCalib calib_{};
