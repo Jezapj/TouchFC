@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -128,6 +129,8 @@ class App {
   bool view_interactive() const { return view_interactive_; }
   bool big_replay_up() const { return replay_clip_ >= 0 && cur_big_; }
   void on_view_click(int x, int y, bool right);
+  bool panel_at(int x, int y) const { return hit_panel(static_cast<float>(x), static_cast<float>(y)) >= 0; }
+  void on_view_move(int x, int y);
   void instant_replay();  // Alt+R and the menu: start the big replay, or close it
 
  private:
@@ -161,6 +164,53 @@ class App {
   void start_team_check(bool prompt);
   bool in_team_check(float x, float y) const {
     return check_prompt_ && check_left_ > 0.f && x >= check_a_.x && y >= check_a_.y && x < check_b_.x && y < check_b_.y;
+  }
+  // Overlay panels the user can drag, top one first. f: where in the free space
+  // (0 left / top, 1 right / bottom), so it holds at any stream or panel size.
+  enum PanelId { kPDead, kPReplay, kPCard, kPStats, kPMap, kPanelN };
+  struct DragPanel {
+    bool moved = false;
+    ImVec2 f{};
+    ImVec2 a{}, b{};  // drawn here at t
+    TimeNs t = 0;
+  };
+  DragPanel panels_[kPanelN];
+  bool panel_drag_ok_ = true;  // the option: panels take the mouse and can be dragged
+  int press_k_ = -1;           // the panel under a held button
+  bool press_right_ = false, press_drag_ = false;
+  ImVec2 press_at_{}, press_off_{};
+  int hit_panel(float x, float y) const {
+    if (menu_open_ && menu_mode()) return -1;
+    if (in_dead_panel(x, y)) return kPDead;
+    const TimeNs now = now_ns();
+    for (int k = kPDead + 1; panel_drag_ok_ && k < kPanelN; ++k) {
+      const DragPanel& p = panels_[k];
+      if (now - p.t < 150000000LL && x >= p.a.x && y >= p.a.y && x < p.b.x && y < p.b.y) return k;
+    }
+    return -1;
+  }
+  ImVec2 panel_pos(int k, ImVec2 sz) const {
+    return ImVec2(panels_[k].f.x * (view_cw_ - sz.x), panels_[k].f.y * (view_ch_ - sz.y));
+  }
+  void next_panel_pos(int k, ImVec2 home) const {
+    const DragPanel& p = panels_[k];
+    if (p.moved) ImGui::SetNextWindowPos(ImVec2(p.f.x * view_cw_, p.f.y * view_ch_), ImGuiCond_Always, p.f);
+    else ImGui::SetNextWindowPos(home, ImGuiCond_Always);
+  }
+  void panel_drawn(int k, ImVec2 a, ImVec2 sz);
+  void load_panels();
+  void save_panels() const;
+  // On the dead-ball panel, when it can turn or move. Picking players or landmarks goes first.
+  bool in_dead_panel(float x, float y) const {
+    return dead_hit_ && !(menu_open_ && menu_mode()) && x >= dead_a_.x && y >= dead_a_.y && x < dead_b_.x && y < dead_b_.y;
+  }
+  ImVec2 view_cursor() const {
+    POINT c{};
+    GetCursorPos(&c);
+    RECT m{};
+    if (menu_open_ && shell() && GetWindowRect(control_hwnd_, &m) && PtInRect(&m, c)) return ImVec2(-1.0e6f, -1.0e6f);
+    ScreenToClient(view_hwnd_, &c);
+    return ImVec2(static_cast<float>(c.x), static_cast<float>(c.y));
   }
   const char* team_name(int t) const {
     return match_.teams_ok && match_.team[t].name[0] ? match_.team[t].name : t == 0 ? "Team A" : "Team B";
@@ -388,6 +438,11 @@ class App {
   TimeNs heat_t_ = 0;
   int dead_rot_ = 0, dead_panel_ = -1;
   TimeNs dead_panel_t0_ = 0;
+  int dead_step_ = 0;                 // clicks on the panel not yet applied: + next, - previous
+  bool dead_hit_ = false;             // dead_a_..dead_b_ takes clicks
+  bool dead_grow_ = false;            // clicked: the area only grows until the cursor leaves it
+  ImVec2 dead_a_{}, dead_b_{};
+  TimeNs dead_shown_t_ = 0;           // last frame the panel was up
   MatchInfo match_{};
   int league_idx_ = 0;
   char last_league_[24]{};  // match_.league the picker last followed
@@ -564,10 +619,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       break;
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
-      if (app && !binding->control && (app->view_interactive() || (app->big_replay_up() && binding->imgui && !ImGui::GetIO().WantCaptureMouse)))
+      if (app && !binding->control && (app->view_interactive() ||
+                                      app->panel_at(static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))) ||
+                                      (app->big_replay_up() && binding->imgui && !ImGui::GetIO().WantCaptureMouse)))
         app->on_view_click(static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam)),
                            msg == WM_RBUTTONDOWN);
       return 0;
+    case WM_MOUSEMOVE:
+      if (app && !binding->control) app->on_view_move(static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam)));
+      break;
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
       if (app && !binding->control) app->on_view_up();
@@ -581,6 +641,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
   return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+constexpr const char* kPanelsFile = "profiles/panels.txt";  // drag on or off, then "id x y" per moved panel
 constexpr const char* kTaskbarPick = "profiles/taskbar.txt";  // 1: a taskbar button, 0: none
 
 // The taskbar button's window. It never opens: a restore opens the menu instead.
@@ -1126,6 +1187,7 @@ void App::draw_view() {
       }
       dl->PopClipRect();
       fade_vtx(dl, map_v0, fade_map_.a);
+      panel_drawn(kPMap, ImVec2(mx, my), ImVec2(mw, mh));
     }
   }
   if (pipe_)
@@ -1238,7 +1300,7 @@ void App::draw_view() {
     draw_dead_panel(cw, ch);
     draw_team_check(cw, ch);
   }
-  update_view_input();  // the prompt takes the mouse only while the cursor is on it
+  update_view_input();  // the prompt and the panels take the mouse only while the cursor is on them
   imgui_end(imgui_target);
 
   if (overlay && view_rtv_ && offscreen_srv_) {
@@ -1281,8 +1343,10 @@ void App::layout_panels(float ox, float oy, float scale, float cw, float ch) {
   const bool replay_on = replay_clip_ >= 0 && !cur_big_;
   view_cw_ = cw;
   view_ch_ = ch;
-  const ImVec2 top(std::max(stats_sz_.x, replay_on ? replay_sz_.x + 16.f : 0.f),
-                   stats_sz_.y + (replay_on ? replay_sz_.y + 40.f : 0.f));
+  // Panels put somewhere by hand stay there: no flipping, and the rest ignore them.
+  const bool under = replay_on && !panels_[kPReplay].moved;
+  const ImVec2 top(std::max(stats_sz_.x, under ? replay_sz_.x + 16.f : 0.f),
+                   stats_sz_.y + (under ? replay_sz_.y + 40.f : 0.f));
 
   PanelRect obs[3];
   int no = 0;
@@ -1319,7 +1383,7 @@ void App::layout_panels(float ox, float oy, float scale, float cw, float ch) {
   const int map_left = flip_map_.side() == 0 ? 1 : 0;
   auto card_rect = [&](int left) {
     const float x = left ? m : cw - m - card_sz_.x;
-    const float y1 = ch - m - (left == map_left ? mh + 8.f : 0.f);
+    const float y1 = ch - m - (left == map_left && !panels_[kPMap].moved ? mh + 8.f : 0.f);
     return PanelRect{x, y1 - card_sz_.y, x + card_sz_.x, y1};
   };
 
@@ -1330,24 +1394,36 @@ void App::layout_panels(float ox, float oy, float scale, float cw, float ch) {
     const bool h[2] = {active && hit(rect(home_left)), active && hit(rect(1 - home_left))};
     f.update(h, now / 1000000, cfg.flip_hold_ms, cfg.flip_react_ms, dt);
   };
-  step(flip_stats_, 0, top_rect, true);
-  step(flip_map_, 1, map_rect, true);
-  step(flip_card_, 0, card_rect, last_poss_track_ != 0);
+  step(flip_stats_, 0, top_rect, !panels_[kPStats].moved);
+  step(flip_map_, 1, map_rect, !panels_[kPMap].moved);
+  step(flip_card_, 0, card_rect, last_poss_track_ != 0 && !panels_[kPCard].moved);
 
   auto place = [](const PanelFlip& f, int home_left, auto rect) {
     const PanelRect r = rect(f.side() == 0 ? home_left : 1 - home_left);
     return ImVec2(r.x0, r.y0);
   };
   const float fdt = std::min(dt, 0.1f);
-  stats_pos_ = fade_stats_.step(place(flip_stats_, 0, top_rect), fdt);
+  auto settle = [&](int k, PanelFade& f, ImVec2 home, ImVec2 sz) {
+    if (!panels_[k].moved) return f.step(home, fdt);
+    f.init = true;
+    f.a = 1.f;
+    return f.pos = panel_pos(k, sz);
+  };
+  stats_pos_ = settle(kPStats, fade_stats_, place(flip_stats_, 0, top_rect), stats_sz_);
+  map_pos_ = settle(kPMap, fade_map_, place(flip_map_, 1, map_rect), ImVec2(mw, mh));
+  card_pos_ = settle(kPCard, fade_card_, place(flip_card_, 0, card_rect), card_sz_);
+  // Under the stats panel, or over it when there is no room below.
+  const float rw = replay_sz_.x + 16.f, rh = replay_sz_.y + 40.f;
   replay_pos_ = ImVec2(stats_pos_.x, stats_pos_.y + stats_sz_.y + 6.f);
-  map_pos_ = fade_map_.step(place(flip_map_, 1, map_rect), fdt);
-  card_pos_ = fade_card_.step(place(flip_card_, 0, card_rect), fdt);
+  if (panels_[kPStats].moved) {
+    if (replay_pos_.y + rh > ch) replay_pos_.y = std::max(0.f, stats_pos_.y - rh - 6.f);
+    replay_pos_.x = std::clamp(replay_pos_.x, 0.f, std::max(0.f, cw - rw));
+  }
 }
 
 void App::draw_stats_panel() {
   const TeamStats& ts = last_team_stats_;
-  ImGui::SetNextWindowPos(stats_pos_, ImGuiCond_Always);
+  next_panel_pos(kPStats, stats_pos_);
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("Stats", nullptr, kPanelFlags);
   const char* code[2] = {match_.teams_ok ? match_.team[0].code : "A", match_.teams_ok ? match_.team[1].code : "B"};
@@ -1439,13 +1515,14 @@ void App::draw_stats_panel() {
   }
   stats_sz_ = ImGui::GetWindowSize();
   fade_vtx(ImGui::GetWindowDrawList(), 0, fade_stats_.a);
+  panel_drawn(kPStats, ImGui::GetWindowPos(), stats_sz_);
   ImGui::End();
 }
 
 void App::draw_card() {
   if (last_poss_track_ == 0 || (last_poss_team_ != 1 && last_poss_team_ != 2)) return;
   const int t = last_poss_team_ - 1;
-  ImGui::SetNextWindowPos(card_pos_, ImGuiCond_Always);
+  next_panel_pos(kPCard, card_pos_);
   ImGui::SetNextWindowBgAlpha(0.6f);
   ImGui::Begin("On ball", nullptr, kPanelFlags);
   const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1466,6 +1543,7 @@ void App::draw_card() {
   }
   card_sz_ = ImGui::GetWindowSize();
   fade_vtx(ImGui::GetWindowDrawList(), 0, fade_card_.a);
+  panel_drawn(kPCard, ImGui::GetWindowPos(), card_sz_);
   ImGui::End();
 }
 
@@ -1600,7 +1678,7 @@ void App::draw_replay() {
     return;
   }
 
-  ImGui::SetNextWindowPos(replay_pos_, ImGuiCond_Always);
+  next_panel_pos(kPReplay, replay_pos_);
   ImGui::SetNextWindowBgAlpha(0.6f * alpha);
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
   ImGui::Begin("Mini replay", nullptr, kPanelFlags);
@@ -1612,7 +1690,8 @@ void App::draw_replay() {
   const ImVec2 p = ImGui::GetCursorScreenPos();
   ImGui::Image(tex, replay_sz_, ImVec2(0, 0), ImVec2(1, 1), ImVec4(1, 1, 1, alpha), ImVec4(0, 0, 0, 0));
   draw_action_arrow(ImGui::GetWindowDrawList(), c, k, t, p, replay_sz_.x, replay_sz_.y, alpha);
-  fade_vtx(ImGui::GetWindowDrawList(), 0, fade_stats_.a);  // it moves with the stats panel
+  if (!panels_[kPReplay].moved) fade_vtx(ImGui::GetWindowDrawList(), 0, fade_stats_.a);  // it moves with the stats panel
+  panel_drawn(kPReplay, ImGui::GetWindowPos(), ImGui::GetWindowSize());
   ImGui::End();
   ImGui::PopStyleVar();
 }
@@ -2166,13 +2245,18 @@ void App::draw_dead_panel(float cw, float ch) {
   constexpr int kDeadPanels = 6;
   const TimeNs now = now_ns();
   track_win();
+  // Play is back: keep taking clicks there for a moment, so a late one does not
+  // pause the stream.
+  if (dead_hit_ && now - dead_shown_t_ > 700000000LL) dead_hit_ = dead_grow_ = false;
+  const int step = std::exchange(dead_step_, 0);
+  const bool ok[kDeadPanels] = {layer(kLayerLineup) && match_.lineup_ok != 0,
+                                layer(kLayerDefLine) && flow_.line.seen_s[0] + flow_.line.seen_s[1] >= 20.f,
+                                layer(kLayerMomentum) && flow_.max_bin >= 0,
+                                layer(kLayerPassMap) && flow_.pass_n[0] + flow_.pass_n[1] >= 10,
+                                layer(kLayerWinProb) && match_.teams_ok != 0,
+                                layer(kLayerTable) && match_.table_n >= 2};
+  const int ready = static_cast<int>(std::count(std::begin(ok), std::end(ok), true));
   auto next_panel = [&](int from) {
-    const bool ok[kDeadPanels] = {layer(kLayerLineup) && match_.lineup_ok != 0,
-                                  layer(kLayerDefLine) && flow_.line.seen_s[0] + flow_.line.seen_s[1] >= 20.f,
-                                  layer(kLayerMomentum) && flow_.max_bin >= 0,
-                                  layer(kLayerPassMap) && flow_.pass_n[0] + flow_.pass_n[1] >= 10,
-                                  layer(kLayerWinProb) && match_.teams_ok != 0,
-                                  layer(kLayerTable) && match_.table_n >= 2};
     for (int k = 0; k < kDeadPanels; ++k)
       if (ok[(from + k) % kDeadPanels]) return (from + k) % kDeadPanels;
     return -1;
@@ -2190,6 +2274,13 @@ void App::draw_dead_panel(float cw, float ch) {
     dead_panel_t0_ = pick == dead_panel_ ? now - 1000000000LL : now;
     dead_panel_ = pick;
   }
+  if (dead_panel_ >= 0 && step != 0 && ready > 1) {
+    const int d = step > 0 ? 1 : kDeadPanels - 1;
+    for (int n = std::abs(step); n > 0; --n)
+      do dead_panel_ = (dead_panel_ + d) % kDeadPanels;
+      while (!ok[dead_panel_]);
+    dead_panel_t0_ = now - 180000000LL;  // a short fade; the 20 s start again
+  }
   static constexpr std::uint32_t kBit[kDeadPanels] = {kLayerLineup, kLayerDefLine, kLayerMomentum,
                                                       kLayerPassMap, kLayerWinProb, kLayerTable};
   if (dead_panel_ < 0 || !layer(kBit[dead_panel_])) {
@@ -2203,7 +2294,8 @@ void App::draw_dead_panel(float cw, float ch) {
                        dead_panel_ == 0 ? 560.f : dead_panel_ == 3 ? 880.f : 700.f);
   if (cw - 2.f * (mw + 40.f) >= 360.f) w = std::min(w, cw - 2.f * (mw + 40.f));
   w = std::min(w, cw - 32.f);
-  ImGui::SetNextWindowPos(ImVec2(0.5f * cw, ch - 16.f), ImGuiCond_Always, ImVec2(0.5f, 1.f));
+  if (panels_[kPDead].moved) next_panel_pos(kPDead, ImVec2());
+  else ImGui::SetNextWindowPos(ImVec2(0.5f * cw, ch - 16.f), ImGuiCond_Always, ImVec2(0.5f, 1.f));
   ImGui::SetNextWindowBgAlpha(0.78f * alpha);
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
   ImGui::Begin("Dead ball", nullptr, kPanelFlags);
@@ -2213,8 +2305,38 @@ void App::draw_dead_panel(float cw, float ch) {
   else if (dead_panel_ == 3) draw_passes(w);
   else if (dead_panel_ == 4) draw_winprob(w);
   else draw_table(w);
+  const ImVec2 cur = view_cursor();
+  const bool clickable = ready > 1 && !(menu_open_ && menu_mode());
+  const bool hover = (clickable || panel_drag_ok_) && in_dead_panel(cur.x, cur.y);
+  if (clickable) {  // a dot per panel, and how to turn them
+    const float r = 3.f * dpi_, pitch = 13.f * dpi_, fs = ImGui::GetFontSize();
+    ImGui::Dummy(ImVec2(w, fs + 2.f * dpi_));
+    const ImVec2 p = ImGui::GetItemRectMin(), q = ImGui::GetItemRectMax();
+    const float cy = 0.5f * (p.y + q.y);
+    auto* dl = ImGui::GetWindowDrawList();
+    float x = p.x + r + 1.f;
+    for (int i = 0; i < kDeadPanels; ++i) {
+      if (!ok[i] && i != dead_panel_) continue;
+      const bool on = i == dead_panel_;
+      dl->AddCircleFilled(ImVec2(x, cy), on ? 1.3f * r : r, with_alpha(on ? ui::kAccent : IM_COL32(255, 255, 255, 90), alpha));
+      x += pitch;
+    }
+    const float ts = 0.88f * fs;
+    auto width = [&](const char* s) { return ImGui::GetFont()->CalcTextSizeA(ts, FLT_MAX, 0.f, s).x; };
+    const char* tip = !hover ? "Click for more" : panel_drag_ok_ ? "Click: next   Right-click: back   Drag: move" : "Click: next   Right-click: back";
+    if (x + width(tip) > p.x + w) tip = "Click: next";
+    const float tw = width(tip);
+    dl->AddText(ImGui::GetFont(), ts, ImVec2(p.x + w - tw, cy - 0.5f * ts), with_alpha(hover ? ui::kInk : ui::kInkDim, alpha), tip);
+  }
+  const ImVec2 a = ImGui::GetWindowPos(), sz = ImGui::GetWindowSize(), b(a.x + sz.x, a.y + sz.y);
+  panel_drawn(kPDead, a, sz);
   ImGui::End();
   ImGui::PopStyleVar();
+  dead_grow_ = dead_grow_ && hover && !press_drag_;
+  dead_a_ = dead_grow_ ? ImVec2(std::min(a.x, dead_a_.x), std::min(a.y, dead_a_.y)) : a;
+  dead_b_ = dead_grow_ ? ImVec2(std::max(b.x, dead_b_.x), std::max(b.y, dead_b_.y)) : b;
+  dead_hit_ = clickable || panel_drag_ok_;
+  dead_shown_t_ = now;
 }
 
 // Both XIs on one pitch: home on the left half, away on the right.
@@ -3372,6 +3494,10 @@ bool App::start_overlay_capture() {
   heat_ = 0.f;
   mm_heat_ok_ = false;
   dead_panel_ = -1;
+  dead_step_ = 0;
+  dead_hit_ = false;
+  press_k_ = -1;
+  press_drag_ = false;
   replay_clip_ = -1;
   set_menu(true);  // the menu stays up after the start until a click elsewhere
   toast(hotkey_ok_ ? "GimmickFC is on. Click off the menu to hide it, Alt+T brings it back."
@@ -4100,15 +4226,13 @@ void App::set_view_interactive(bool on) {
 
 // The overlay takes clicks while the menu is open (a click hides it, or sets a
 // team or landmark), while the big replay is up (a click anywhere closes it),
-// and under the cursor when that is on the team check's prompt.
+// and under the cursor when that is on the team check's prompt or a panel.
 void App::update_view_input() {
   if (!shell()) return;
   bool on = pipe_ != nullptr && (menu_open_ || (replay_clip_ >= 0 && cur_big_));
-  if (!on && pipe_ && check_prompt_ && check_left_ > 0.f) {
-    POINT c{};
-    GetCursorPos(&c);
-    ScreenToClient(view_hwnd_, &c);
-    on = in_team_check(static_cast<float>(c.x), static_cast<float>(c.y));
+  if (!on && pipe_) {
+    const ImVec2 c = view_cursor();
+    on = in_team_check(c.x, c.y) || hit_panel(c.x, c.y) >= 0;
   }
   // Not between a press and its release: the player would get half a click.
   if (!on && view_interactive_ && GetCapture() == view_hwnd_) return;
@@ -4164,7 +4288,70 @@ void App::dismiss_on_outside_click() {
   set_menu(false, false);  // the clicked window keeps the keyboard
 }
 
+void App::on_view_move(int x, int y) {
+  if (press_k_ < 0 || press_right_ || !panel_drag_ok_) return;
+  const ImVec2 at(static_cast<float>(x), static_cast<float>(y));
+  if (!press_drag_ && std::hypot(at.x - press_at_.x, at.y - press_at_.y) < 5.f * dpi_) return;
+  press_drag_ = true;
+  DragPanel& p = panels_[press_k_];
+  const float fw = view_cw_ - (p.b.x - p.a.x), fh = view_ch_ - (p.b.y - p.a.y);
+  p.moved = true;
+  p.f.x = fw > 1.f ? std::clamp((at.x - press_off_.x) / fw, 0.f, 1.f) : 0.f;
+  p.f.y = fh > 1.f ? std::clamp((at.y - press_off_.y) / fh, 0.f, 1.f) : 0.f;
+}
+
+// Each panel calls this as it is drawn: where it can be grabbed, and its outline.
+void App::panel_drawn(int k, ImVec2 a, ImVec2 sz) {
+  DragPanel& p = panels_[k];
+  p.a = a;
+  p.b = ImVec2(a.x + sz.x, a.y + sz.y);
+  p.t = now_ns();
+  // Released where we did not hear it (another window took the mouse): let go.
+  if (press_k_ >= 0 && GetCapture() != view_hwnd_) {
+    if (press_drag_) save_panels();
+    press_k_ = -1;
+    press_drag_ = false;
+  }
+  if (press_k_ >= 0 ? press_k_ != k : [&] { const ImVec2 c = view_cursor(); return hit_panel(c.x, c.y) != k; }()) return;
+  const bool drag = press_k_ == k && press_drag_;
+  ImGui::GetForegroundDrawList()->AddRect(p.a, p.b, with_alpha(ui::kAccent, drag ? 1.f : 0.7f), k == kPMap ? 0.f : ImGui::GetStyle().WindowRounding, 0,
+                                          (drag ? 2.5f : 1.5f) * dpi_);
+  if (view_interactive_) ImGui::SetMouseCursor(k == kPDead && !drag ? ImGuiMouseCursor_Hand : ImGuiMouseCursor_ResizeAll);
+}
+
+void App::load_panels() {
+  std::ifstream in(kPanelsFile);
+  int on = 1, k = 0;
+  if (in >> on) panel_drag_ok_ = on != 0;
+  for (float x = 0.f, y = 0.f; in >> k >> x >> y;)
+    if (k >= 0 && k < kPanelN && std::isfinite(x) && std::isfinite(y)) {
+      panels_[k].moved = true;
+      panels_[k].f = ImVec2(std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f));
+    }
+}
+
+void App::save_panels() const {
+  std::error_code ec;
+  std::filesystem::create_directories("profiles", ec);
+  std::ofstream out(kPanelsFile);
+  out << (panel_drag_ok_ ? 1 : 0) << '\n';
+  for (int k = 0; k < kPanelN; ++k)
+    if (panels_[k].moved) out << k << ' ' << panels_[k].f.x << ' ' << panels_[k].f.y << '\n';
+}
+
 void App::on_view_up() {
+  if (press_k_ >= 0) {
+    const int k = std::exchange(press_k_, -1);
+    if (std::exchange(press_drag_, false)) {
+      save_panels();
+    } else if (k == kPDead) {
+      dead_step_ += press_right_ ? -1 : 1;
+      dead_grow_ = true;
+    } else if (menu_open_) {
+      set_menu(false);  // a plain click off the menu, as anywhere else
+    }
+    return;
+  }
   if (!view_dismiss_) return;
   view_dismiss_ = false;
   if (menu_open_) set_menu(false);
@@ -4262,7 +4449,17 @@ void App::on_view_click(int x, int y, bool right) {
     big_replay_ = false;  // a click anywhere, on the big replay or off it, closes it
     return;
   }
-  if (in_team_check(static_cast<float>(x), static_cast<float>(y)) || !menu_open_) return;  // the prompt's own click
+  if (in_team_check(static_cast<float>(x), static_cast<float>(y))) return;  // the prompt's own click
+  const ImVec2 at(static_cast<float>(x), static_cast<float>(y));
+  if (const int k = hit_panel(at.x, at.y); k >= 0) {  // a click or the start of a drag: known on release
+    press_k_ = k;
+    press_right_ = right;
+    press_drag_ = false;
+    press_at_ = at;
+    press_off_ = ImVec2(at.x - panels_[k].a.x, at.y - panels_[k].a.y);
+    return;
+  }
+  if (!menu_open_) return;
   if (!menu_mode()) {
     view_dismiss_ = true;  // hides on release, so the player under it never sees the click
     return;
@@ -4679,6 +4876,23 @@ void App::draw_display_card(Config& cfg) {
     ImGui::SetNextItemWidth(-1);
     changed |= ImGui::SliderInt("##mapspeed", &speed, 1, 20, "heat speed %d");
     ImGui::SetItemTooltip("How fast the minimap's territory heat follows play. Low: slow, smooth drift. High: reacts at once.");
+  });
+  ImGui::Spacing();
+  ui::caption("PANEL POSITIONS");
+  columns("##panels", [&] {
+    ImGui::TableNextColumn();
+    if (ui::toggle("Drag to move", &panel_drag_ok_,
+                   "Drag any panel on the video: stats, minimap, on-ball card, mini replay and the out-of-play panels. Off: "
+                   "clicks go through them to the stream."))
+      save_panels();
+    ImGui::TableNextColumn();
+    const bool any = std::any_of(std::begin(panels_), std::end(panels_), [](const DragPanel& p) { return p.moved; });
+    ImGui::BeginDisabled(!any);
+    if (ui::button("Put panels back", ui::Kind::Normal, ImVec2(-1, 0), "Every panel to its usual place.")) {
+      for (DragPanel& p : panels_) p.moved = false;
+      save_panels();
+    }
+    ImGui::EndDisabled();
   });
   if (changed) {
     cfg.show_boxes = boxes ? 1 : 0;
@@ -5223,6 +5437,7 @@ int App::run() {
         menu_moved_ = true;
       }
     }
+    load_panels();
     tray_ok_ = tray_add(control_hwnd_);
     if (create_task_window()) {
       int on = 1;

@@ -91,7 +91,8 @@ On a live stream, open `build\windows-msvc\app\Release\touchfc.exe` (double-clic
    - **Home:**
      - Teams: click a team to choose its colour, **Switch** to swap the two teams, **Flip direction**, **Find kits again**, and **Clear names, search again** if the wrong names were read.
      - Match: the 1st / 2nd half switch, **Half time**, instant replay, cards, and **Reset stats** (asks first).
-     - Display: a switch for each extra on the overlay. In play: shot / key pass pop-ups, turnover pop-up, goal banner, flames. Out of play: lineups, back line heights, match momentum.
+     - Display: a switch for each extra on the overlay. In play: shot / key pass pop-ups, turnover pop-up, goal banner, flames. Out of play: lineups, back line heights, match momentum and more, one at a time. Click the panel on the video for the next one, right-click to go back.
+     - Panel positions: drag any panel on the video (stats, minimap, on-ball card, mini replay, out-of-play panels) to move it; it stays there next time. **Put panels back** undoes that. Turn **Drag to move** off to let clicks through to the stream.
    - **Match:** league, date, home and away teams. This fetches lineups, form and kit colours, and makes A the home team. `--match eng.1:YYYYMMDD:home:away` does it from the command line.
    - **Replays:** the last few shots and key passes (8 by default). **Play** shows one again over the stream.
    - **Advanced:** **Click players on the video to set their team** (left-click for the first team, right-click for the second, and the rest follow that colour; clicks on the video don't hide the menu while it is on), pitch calibration by clicking the video, the taskbar button on or off (also on the tray icon's right-click menu), a performance overlay, and every threshold with profile save and load.
