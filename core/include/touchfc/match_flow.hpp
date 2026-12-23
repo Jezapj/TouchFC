@@ -244,6 +244,16 @@ class MatchFlow {
       return;
     }
   }
+  // The user's reset: threat, shots, passes and lines from zero. The minute,
+  // the half-time mark and the goals are the match's, not ours, so they stay.
+  void reset() noexcept {
+    FlowSnapshot n{};
+    n.cur_bin = s_.cur_bin;
+    n.half2_bin = s_.half2_bin;
+    n.goal_n = s_.goal_n;
+    for (int i = 0; i < s_.goal_n; ++i) n.goals[i] = s_.goals[i];
+    s_ = n;
+  }
   void second_half() noexcept { s_.half2_bin = s_.cur_bin; }
   void first_half() noexcept { s_.half2_bin = -1; }
 

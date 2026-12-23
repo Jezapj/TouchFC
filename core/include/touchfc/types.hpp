@@ -109,7 +109,8 @@ enum class CmdType : std::uint8_t {
   SwapTeams,       // A <-> B: seeds, tracks, stats and attack direction
   AutoTeams,       // forget clicks; find kits and direction again
   SetHalf,         // u8a = 1 or 2: the half being played (2 swaps ends)
-  HalfTime         // u8a = 1: pause stats and go to the 2nd half; 0: resume stats
+  HalfTime,        // u8a = 1: pause stats and go to the 2nd half; 0: resume stats
+  ResetStats       // vision stats, momentum, passes and the event log from zero; score, half and teams stay
 };
 
 struct UiCommand {
@@ -205,7 +206,7 @@ struct Config {
   std::uint16_t roi_frames = 75;     // wide frames to find the scorebug
   std::uint16_t flip_react_ms = 150;  // a panel hit this long moves
   std::uint8_t det_interval = 1;
-  std::uint8_t show_boxes = 0;       // the menu shows them while open, for team clicks
+  std::uint8_t show_boxes = 0;       // shown anyway while teams are confirmed or clicked
   std::uint8_t attack_dir = 1;
   std::uint8_t ball_tiling = 0;
   std::uint8_t kp_interval = 4;      // keypoint model every Nth wide frame
@@ -243,7 +244,8 @@ struct Config {
   std::uint8_t kp_close = 1;       // keypoint model on close shots too, not only wide ones
   std::uint8_t minimap_uncal_mode = 0;  // MinimapUncalMode
   std::uint8_t minimap_speed = 5;       // minimap heat eases with a time constant of 4 / speed s
-  std::uint8_t pad_end[2]{};     // explicit: no implicit padding (SeqLock copies the bytes)
+  std::uint8_t team_confirm_s = 3;      // boxes and the switch-teams prompt after the teams are found (0: off)
+  std::uint8_t pad_end[1]{};     // explicit: no implicit padding (SeqLock copies the bytes)
 };
 
 // Config.layers: overlay pieces the user can switch off.

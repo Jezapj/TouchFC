@@ -147,6 +147,7 @@ class Services {
   std::vector<ServiceCmd> queue_;
   std::vector<espn::TeamEntry> teams_;
   std::string league_ = "eng.1";
+  std::string user_league_ = "eng.1";  // last picked by hand; league_ can move to where the teams were found
   std::string date_;
   MatchInfo m_{};
   bool dirty_ = true;

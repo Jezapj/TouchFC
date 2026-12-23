@@ -3286,6 +3286,35 @@ TEST_CASE("espn: cards and substitutions from keyEvents") {
   REQUIRE(m.cards_of(0, kCardYellow) == 0);
 }
 
+TEST_CASE("Stats reset: counts go, the match's own marks stay") {
+  MatchFlow f;
+  f.set_bin(50);
+  f.second_half();
+  f.shot(1, 0.4f);
+  f.pass(2, 0.f, 0.f, 10.f, 5.f, true, 1);
+  f.goal(1);
+  f.reset();
+  const FlowSnapshot& s = f.snapshot();
+  REQUIRE(s.shot_n == 0);
+  REQUIRE(s.pass_n[1] == 0);
+  REQUIRE(s.max_bin == -1);
+  REQUIRE(s.threat[0][50] == 0.f);
+  REQUIRE(s.cur_bin == 50);
+  REQUIRE(s.half2_bin == 50);
+  REQUIRE(s.goal_n == 1);
+  REQUIRE(s.goals[0].team == 1);
+
+  EventDetector d;
+  EventParams p;
+  Event out[4];
+  d.goal_shot(100.f, 1, out, p);
+  REQUIRE(d.team_stats().shots[0] == 1);
+  d.reset();
+  REQUIRE(d.team_stats().shots[0] == 0);
+  REQUIRE(d.team_stats().xg[0] == 0.f);
+  REQUIRE_FALSE(d.take_back_goal(1));  // nothing left to undo
+}
+
 TEST_CASE("HalfTime: the user's pick holds") {
   HalfTime h;
   h.force(true);

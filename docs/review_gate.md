@@ -255,6 +255,21 @@ Pending: a real fine-tuned D-FINE-N or RF-DETR-Nano compared with yolov8n on the
 | Overlay | `draw_view` | HUD and the M1 test box only with the performance overlay. Boxes off by default (`show_boxes` 0), shown while the menu is open. Toasts: started, kits found, direction found, team clicks. Segoe UI, rounded panels. |
 | Checked | ffplay with `right_side_pitch.mp4`, YOLO11n 960, `--recordable` screenshots | Card sized to content (auto-resize clamps to the card, so content height is measured). `WindowFromPoint` over the clip: TouchFC with the menu open, the player when closed. Change window then Start again: no crash, clean exit. Tests 774 / 64, selftest 0. Not checked: a real click on a player, the tray menu by hand, a second monitor, DPI other than the dev box. |
 
+## Menu rework (after M17)
+
+Replaces the M17 notes on the Home tab, clicks on the video and boxes while the menu is open.
+
+| What | Where | Notes |
+|---|---|---|
+| Controls | [`ui_kit.hpp`](../app/src/ui_kit.hpp) | Cards, toggles, the half switch, buttons by kind, shirt tiles. The menu is 680 px wide at 100% scale, capped to the monitor, tab bodies scroll. |
+| Click off to hide | `App::dismiss_on_outside_click`, `on_view_up` | A click on the video is swallowed and hides the menu on release, so the stream does not pause. Presses on other windows are polled. Not while calibrating or fixing teams. |
+| Fix a player's team | Advanced tab, `click_teams_` | Off by default. Left-click A, right-click B. |
+| Colours | `draw_kit_popup`, `kit_color` | Per team, for boxes, minimap and panels. Display only: kit matching is unchanged. Kept for the session, reset with a new window. |
+| Clear names | `Services` ClearTeams | Also drops the votes, held score and provider state, and goes back to the user's league. |
+| Reset stats | `CmdType::ResetStats`, `EventDetector::reset`, `MatchFlow::reset` | After a confirm dialog. Keeps teams, direction, half and goals. |
+| Team check | `pump_team_check`, `draw_team_check`, `team_confirm_s` (3, 0 = off) | On kits found, once more when names arrive. Waits for a wide shot with three of each team; the timer holds while the cursor is on it. The overlay takes clicks only while the cursor is on the prompt. |
+| Checked | Test clip in a 1720x968 ffplay window, posted clicks, screenshots | Prompt, switch, colour pick, reset dialog, half switch, clear names, click mode on and off. Tests 2423 / 123, selftest 0. Not checked: the prompt with a real mouse while the menu is closed, display scale other than 100%, clear names with a provider, a broadcast. |
+
 ## Match flow (M18)
 
 | What | Where | Notes |

@@ -147,17 +147,19 @@ void tray_popup(HWND owner, bool capturing) {
   DestroyMenu(m);
 }
 
-ImFont* apply_shell_style(float s) {
+ShellFonts apply_shell_style(float s) {
   ImGuiIO& io = ImGui::GetIO();
   char dir[MAX_PATH]{};
   GetWindowsDirectoryA(dir, MAX_PATH);
   const std::string fonts = std::string(dir) + "\\Fonts\\";
-  ImFont* title = nullptr;
+  ShellFonts out;
   if (GetFileAttributesA((fonts + "segoeui.ttf").c_str()) != INVALID_FILE_ATTRIBUTES) {
     io.Fonts->AddFontFromFileTTF((fonts + "segoeui.ttf").c_str(), 16.f * s);
     const std::string bold = fonts + "segoeuib.ttf";
-    if (GetFileAttributesA(bold.c_str()) != INVALID_FILE_ATTRIBUTES)
-      title = io.Fonts->AddFontFromFileTTF(bold.c_str(), 24.f * s);
+    if (GetFileAttributesA(bold.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      out.title = io.Fonts->AddFontFromFileTTF(bold.c_str(), 24.f * s);
+      out.bold = io.Fonts->AddFontFromFileTTF(bold.c_str(), 16.f * s);
+    }
   }
   ImGuiStyle& st = ImGui::GetStyle();
   st = ImGuiStyle();
@@ -198,7 +200,7 @@ ImFont* apply_shell_style(float s) {
   c[ImGuiCol_Separator] = ImVec4(1, 1, 1, 0.08f);
   c[ImGuiCol_Text] = ImVec4(0.93f, 0.94f, 0.96f, 1.f);
   c[ImGuiCol_TextDisabled] = ImVec4(0.58f, 0.61f, 0.66f, 1.f);
-  return title;
+  return out;
 }
 
 }  // namespace touchfc

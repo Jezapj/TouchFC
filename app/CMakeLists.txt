@@ -74,7 +74,8 @@ add_executable(touchfc
   src/text_rec.cpp
   src/jpeg_win.cpp
   src/services.cpp
-  src/shell_win.cpp)
+  src/shell_win.cpp
+  src/ui_kit.cpp)
 target_include_directories(touchfc PRIVATE
   src
   ${TOUCHFC_CPPWINRT})

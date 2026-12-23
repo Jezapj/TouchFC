@@ -30,8 +30,13 @@ bool tray_add(HWND owner);
 void tray_remove(HWND owner);
 void tray_popup(HWND owner, bool capturing);
 
+struct ShellFonts {
+  ImFont* title = nullptr;  // 24 px bold
+  ImFont* bold = nullptr;   // the body size, bold
+};
+
 // Segoe UI, rounded dark theme. Call before the context's first frame.
-// Returns the title font, or nullptr when Segoe UI is missing.
-ImFont* apply_shell_style(float dpi_scale);
+// The fonts are nullptr when Segoe UI is missing.
+ShellFonts apply_shell_style(float dpi_scale);
 
 }  // namespace touchfc

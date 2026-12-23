@@ -1164,7 +1164,7 @@ void Services::handle(const ServiceCmd& c) {
     case ServiceCmd::Kind::SetLeague: {
       {
         std::lock_guard<std::mutex> lock(mu_);
-        league_ = c.league;
+        league_ = user_league_ = c.league;
       }
       if (c.date[0]) date_ = c.date;
       load_teams();
@@ -1180,8 +1180,21 @@ void Services::handle(const ServiceCmd& c) {
       m_ = m;
       prov_ = {};
       gfix_.clear();
+      prov_ahead_s_ = -1;
       for (GlyphBank& g : glyphs_) g.clear();
-      status("cleared");
+      vote_ = {};
+      score_vote_ = {};
+      score_held_ = false;
+      last_unparsed_.clear();
+      // The search may have moved to another league: back to the user's.
+      if (league() != user_league_) {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          league_ = user_league_;
+        }
+        load_teams();
+      }
+      status("names cleared, reading the scorebug for the teams again");
       break;
     }
     case ServiceCmd::Kind::Refresh:

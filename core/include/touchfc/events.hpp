@@ -202,6 +202,8 @@ class EventDetector {
   // with its shot: the shot carries the chance).
   float last_shot_xg() const noexcept { return last_shot_xg_; }
   float last_key_xg() const noexcept { return last_key_xg_; }
+  // Every count, rating and open move from zero (the user's reset).
+  void reset() noexcept { *this = EventDetector{}; }
   // Teams relabelled A <-> B (auto kits ordered late, or the user's swap).
   void swap_teams() noexcept {
     stats_.swap();

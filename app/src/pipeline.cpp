@@ -1445,6 +1445,8 @@ void Pipeline::seed_kits(const Config& cfg) {
 // teams are known, then every 10 s), read MatchInfo back, log goals, seed kits.
 void Pipeline::update_match(FrameSlot& slot, const Config& cfg) {
   if (const MatchInfo* m = match_t3_.try_read()) {
+    // Names cleared: the next ones may be the other way round.
+    if (match_.teams_ok && !m->teams_ok) kit_order_done_ = false;
     match_ = *m;
     // New score boxes, or a score just confirmed: a new pixel reference.
     if (match_.score_ref_seq != score_ref_seq_) {
@@ -1639,6 +1641,13 @@ void Pipeline::run_t3() {
         stats_paused.store(stats_paused_, std::memory_order_relaxed);
         if (stats_paused_) set_half(true);
         log_line(stats_paused_ ? "half time: stats paused, second half set" : "half time pause ended by the user");
+      } else if (command.type == CmdType::ResetStats) {
+        events_.reset();
+        flow_.reset();
+        flow_dirty_ = true;
+        poss_n_ = 0;  // spadl.csv starts again too
+        last_event_t_s_ = -1.f;
+        log_line("stats reset by the user");
       } else if (command.type == CmdType::TestReplay) {
         request_clip(play_t_s_ - kClipAfterS, nullptr, 2);
       } else if (command.type == CmdType::SetAnchor) {

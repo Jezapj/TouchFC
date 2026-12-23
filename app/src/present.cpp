@@ -8,6 +8,7 @@
 #include "services.hpp"
 #include "shell_win.hpp"
 #include "threads_win.hpp"
+#include "ui_kit.hpp"
 #include "win_time.hpp"
 
 #include "touchfc/leagues.hpp"
@@ -118,6 +119,7 @@ class App {
   // Overlay shell: Alt+T, tray, clicks on the video while the menu is open.
   bool shell() const { return args_.mode == AppArgs::Mode::Overlay; }
   void toggle_menu() { set_menu(!menu_open_); }
+  void on_view_up();  // a click on the video, off the menu, ends: hide the menu
   void on_close();  // live: hide the menu; before capture: quit
   void on_tray(LPARAM lp);
   void on_shell_cmd(UINT id);
@@ -127,12 +129,41 @@ class App {
   void instant_replay();  // Alt+R and the menu: start the big replay, or close it
 
  private:
-  void set_menu(bool open);
+  // refocus: closing hands the keyboard back to the stream's window.
+  void set_menu(bool open, bool refocus = true);
+  void dismiss_on_outside_click();
+  bool mouse_pressed();  // a left or right press anywhere since the last call
+  bool mouse_down_[2]{};
+  bool menu_mode() const { return calib_mode_ || click_teams_; }  // clicks on the video do something
   void set_view_interactive(bool on);
   void place_menu();
   void draw_menu();
   void draw_start_card();
   void draw_live_card();
+  void draw_menu_header();
+  void draw_home(Config& cfg);
+  void draw_teams_card();
+  void draw_team_tile(int t, float w, float h);
+  void draw_kit_popup(int t);
+  void draw_display_card(Config& cfg);
+  void draw_advanced(Config& cfg);
+  void draw_reset_modal();
+  bool body_begin(const char* id, float& h, float min_h);
+  void body_end(float& h);
+  // The teams were just found: boxes on, and a prompt to swap them.
+  void pump_team_check();
+  void draw_team_check(float cw, float ch);
+  void start_team_check(bool prompt);
+  bool in_team_check(float x, float y) const {
+    return check_prompt_ && check_left_ > 0.f && x >= check_a_.x && y >= check_a_.y && x < check_b_.x && y < check_b_.y;
+  }
+  const char* team_name(int t) const {
+    return match_.teams_ok && match_.team[t].name[0] ? match_.team[t].name : t == 0 ? "Team A" : "Team B";
+  }
+  ImFont* bold_font() const {
+    ImFont* f = ImGui::GetCurrentContext() == view_binding_.imgui ? view_fonts_.bold : menu_fonts_.bold;
+    return f ? f : ImGui::GetFont();
+  }
   void stop_capture(const char* why);
   void toast(std::string text, double seconds = 4.0);
   void push_cmd(const UiCommand& cmd);
@@ -306,6 +337,7 @@ class App {
   std::uint8_t wp_hist_[kFlowBins][2]{};  // home, away win % + 1 per match minute (0: none)
   std::uint32_t wp_event_ = 0xffffffffu;
   void draw_layer_toggles(Config& cfg);
+  bool layer_cells(Config& cfg, int group);
   void draw_replays_tab(Config& cfg);
   void draw_match_controls();
   void draw_bookings();
@@ -379,6 +411,7 @@ class App {
   std::array<float, kMaxDetections> mm_x_{};
   std::array<float, kMaxDetections> mm_y_{};
   std::array<ImU32, kMaxDetections> mm_col_{};
+  std::array<std::uint8_t, kMaxDetections> mm_team_{};  // 1, 2: drawn in the kit colour of the moment
   bool mm_ball_ = false;
   float mm_bx_ = 0.f;
   float mm_by_ = 0.f;
@@ -419,6 +452,20 @@ class App {
   bool view_interactive_ = false;
   bool show_diag_ = true;  // the HUD; off in overlay mode
   bool calib_mode_ = false;
+  bool click_teams_ = false;   // Advanced: clicks on the video set a player's team
+  bool view_dismiss_ = false;  // a click off the menu went down on the video
+  bool drop_popups_ = false;   // close the menu's pop-ups on its next frame
+  TimeNs dismissed_t_ = 0;     // when a click elsewhere hid the menu
+  float menu_max_h_ = 900.f;
+  float home_h_ = 0.f, match_h_ = 0.f, replays_h_ = 0.f, adv_h_ = 0.f;  // tab contents, last frame
+  // Colours picked by hand, per side; they stay with the name when the teams swap.
+  bool kit_set_[2]{};
+  float kit_rgb_[2][3]{};
+  // Team check: seconds left (held while the cursor is on the prompt), and where the prompt is.
+  float check_left_ = 0.f, check_age_ = 0.f, check_total_ = 3.f;
+  bool check_prompt_ = false, check_wait_ = false;
+  ImVec2 check_a_{}, check_b_{};
+  bool seen_named_ = false;
   bool raise_menu_ = false;
   bool hotkey_ok_ = false;
   bool replay_key_ok_ = false;  // Alt+R
@@ -427,7 +474,7 @@ class App {
   POINT menu_off_{}, drag_cursor_{}, drag_win_{};
   bool tray_ok_ = false;
   bool quit_ = false;
-  ImFont* title_font_ = nullptr;
+  ShellFonts menu_fonts_{}, view_fonts_{};
   ImVec2 menu_sz_{460.f, 300.f};
   float dpi_ = 1.f;
   float view_ox_ = 0.f, view_oy_ = 0.f, view_scale_ = 1.f;
@@ -457,6 +504,11 @@ class App {
 };
 
 App* g_app = nullptr;
+
+// Text colour on c, at opacity a.
+ImU32 with_ink(ImU32 c, float a) {
+  return (ui::ink_on(c) & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.f * std::clamp(a, 0.f, 1.f)) << IM_COL32_A_SHIFT);
+}
 
 // Scales the alpha of everything a draw list has received since vertex `from`.
 void fade_vtx(ImDrawList* dl, int from, float a) {
@@ -507,6 +559,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       if (app && !binding->control && (app->view_interactive() || (app->big_replay_up() && binding->imgui && !ImGui::GetIO().WantCaptureMouse)))
         app->on_view_click(static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam)),
                            msg == WM_RBUTTONDOWN);
+      return 0;
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+      if (app && !binding->control) app->on_view_up();
       return 0;
     case WM_DESTROY:
       PostQuitMessage(0);
@@ -656,10 +712,8 @@ void App::remember(const FrameSlot& slot) {
       const std::uint8_t t = slot.det_team[i];
       mm_x_[mm_n_] = slot.pitch_x[i];
       mm_y_[mm_n_] = slot.pitch_y[i];
-      mm_col_[mm_n_] = t == 1 ? kit_color(0)
-                       : t == 2 ? kit_color(1)
-                       : slot.dets[i].class_id == 1 ? IM_COL32(255, 220, 32, 255)
-                                                    : IM_COL32(0, 220, 220, 255);
+      mm_team_[mm_n_] = t == 1 || t == 2 ? t : 0;
+      mm_col_[mm_n_] = slot.dets[i].class_id == 1 ? IM_COL32(255, 220, 32, 255) : IM_COL32(0, 220, 220, 255);
       ++mm_n_;
     }
     mm_ball_ = slot.ball_ok != 0;
@@ -833,6 +887,14 @@ void App::draw_view() {
     gpu_.context->ClearRenderTargetView(offscreen_rtv_.Get(), clear);
   }
 
+  if (check_left_ > 0.f && check_prompt_) {
+    // The overlay lets the mouse through, so it hears of no moves: ask.
+    POINT c{};
+    GetCursorPos(&c);
+    ScreenToClient(view_hwnd_, &c);
+    ImGui::SetCurrentContext(view_binding_.imgui);
+    ImGui::GetIO().AddMousePosEvent(static_cast<float>(c.x), static_cast<float>(c.y));
+  }
   imgui_begin(view_binding_);
   if (show_diag_ && have_frame_ && last_draw_.box_w > 1.f) {
     const ImVec2 a(ox + last_draw_.box_x * scale, oy + last_draw_.box_y * scale);
@@ -850,9 +912,12 @@ void App::draw_view() {
         IM_COL32(200, 200, 200, 255),
     };
     auto* dl = ImGui::GetForegroundDrawList();
-    // Boxes also show while the menu is open: a click on one fixes its team.
+    // Boxes also show while clicks set a player's team, and for the team check.
+    const bool checking = check_left_ > 0.f;
+    const bool picking = menu_open_ && click_teams_ && !calib_mode_;
     const std::uint32_t shown =
-        pipe_ && !pipe_->config().load().show_boxes && !view_interactive_ ? 0 : last_det_count_;
+        pipe_ && !pipe_->config().load().show_boxes && !checking && !picking ? 0 : last_det_count_;
+    auto* box_dl = checking ? ImGui::GetBackgroundDrawList() : dl;  // under the prompt
     for (std::uint32_t i = 0; i < shown; ++i) {
       const Detection& d = last_dets_[i];
       const bool teamed = last_team_[i] == 1 || last_team_[i] == 2;
@@ -860,6 +925,20 @@ void App::draw_view() {
                                : kClassColor[d.class_id < 4 ? d.class_id : 4];
       const ImVec2 a(ox + d.x * scale, oy + d.y * scale);
       const ImVec2 b(ox + (d.x + d.w) * scale, oy + (d.y + d.h) * scale);
+      if (checking) {
+        // Which team is which: the kit colour, thick, with the team's code.
+        if (!teamed) continue;
+        const float r = 4.f * dpi_, k = std::min(1.f, check_left_ / 0.25f);
+        const ImU32 kc = (col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.f * k) << IM_COL32_A_SHIFT);
+        const char* tag = code(last_team_[i] - 1);
+        const ImVec2 ts = ImGui::CalcTextSize(tag);
+        const ImVec2 q(0.5f * (a.x + b.x - ts.x) - 5.f * dpi_, a.y - ts.y - 3.f * dpi_);
+        box_dl->AddRect(a, b, IM_COL32(0, 0, 0, static_cast<int>(120 * k)), r, 0, 4.f * dpi_);
+        box_dl->AddRect(a, b, kc, r, 0, 2.5f * dpi_);
+        box_dl->AddRectFilled(q, ImVec2(q.x + ts.x + 10.f * dpi_, a.y - 1.f * dpi_), kc, r);
+        box_dl->AddText(ImVec2(q.x + 5.f * dpi_, q.y + 1.f * dpi_), with_ink(kc, k), tag);
+        continue;
+      }
       dl->AddRect(a, b, col, 0.f, 0, 1.5f);
       if (d.track_id != 0) {
         char label[16];
@@ -984,7 +1063,7 @@ void App::draw_view() {
         for (std::uint32_t i = 0; i < mm_n_; ++i) {  // dark rim: a dot stays visible on its own team's heat
           const ImVec2 c = map(mm_x_[i], mm_y_[i]);
           dl->AddCircleFilled(c, 4.f, IM_COL32(10, 14, 12, 200) & dim);
-          dl->AddCircleFilled(c, 3.f, mm_col_[i] & dim);
+          dl->AddCircleFilled(c, 3.f, (mm_team_[i] ? kit_color(mm_team_[i] - 1) : mm_col_[i]) & dim);
         }
         if (mm_ball_) dl->AddCircleFilled(map(mm_bx_, mm_by_), 4.f, IM_COL32(255, 255, 255, 255) & dim);
       }
@@ -1005,9 +1084,7 @@ void App::draw_view() {
   if (have_frame_) draw_news(cw);
   if (shell() && pipe_) {
     // First-run news, once each: kits, then direction.
-    const std::uint8_t src = pipe_->team_source.load(std::memory_order_relaxed);
-    if (src != seen_team_source_ && src == 1) toast("Teams found from the shirts.");
-    seen_team_source_ = src;
+    pump_team_check();
     const bool dir = pipe_->dir_found.load(std::memory_order_relaxed);
     if (dir && !seen_dir_)
       toast(std::string("Attack direction found: team A attacks ") + (pipe_->attack_dir.load() > 0 ? "right." : "left."));
@@ -1026,12 +1103,12 @@ void App::draw_view() {
                         IM_COL32(46, 200, 110, static_cast<int>(255 * fade)));
     fg->AddText(ImVec2(a.x + px, a.y + py), IM_COL32(240, 242, 245, static_cast<int>(255 * fade)), toast_.c_str());
   }
-  if (view_interactive_) {
+  if (view_interactive_ && menu_open_ && menu_mode()) {
     char hint[160];
     if (calib_mode_)
       std::snprintf(hint, sizeof(hint), "Click: %s   (right-click skips, Esc finishes)", kPitchLandmarkName[calib_pick_]);
     else
-      std::snprintf(hint, sizeof(hint), "Left-click a player: team A.  Right-click: team B.");
+      std::snprintf(hint, sizeof(hint), "Left-click a player: %s.   Right-click: %s.   Esc when done", code(0), code(1));
     const ImVec2 sz = ImGui::CalcTextSize(hint);
     const ImVec2 a(0.5f * (cw - sz.x) - 12.f * dpi_, ch - sz.y - 34.f * dpi_);
     auto* fg = ImGui::GetForegroundDrawList();
@@ -1108,7 +1185,9 @@ void App::draw_view() {
     draw_card();
     draw_replay();
     draw_dead_panel(cw, ch);
+    draw_team_check(cw, ch);
   }
+  update_view_input();  // the prompt takes the mouse only while the cursor is on it
   imgui_end(imgui_target);
 
   if (overlay && view_rtv_ && offscreen_srv_) {
@@ -1522,13 +1601,7 @@ float hash01(int i) {
   return static_cast<float>(h & 0xffffu) / 65535.f;
 }
 
-// Black or white, whichever reads on the colour.
-ImU32 ink_on(ImU32 c) {
-  const float l = 0.299f * static_cast<float>((c >> IM_COL32_R_SHIFT) & 0xff) +
-                  0.587f * static_cast<float>((c >> IM_COL32_G_SHIFT) & 0xff) +
-                  0.114f * static_cast<float>((c >> IM_COL32_B_SHIFT) & 0xff);
-  return l > 150.f ? IM_COL32(10, 10, 12, 255) : IM_COL32(250, 250, 250, 255);
-}
+using ui::ink_on;
 
 // A quad with one colour along the top edge and another along the bottom.
 void grad_quad(ImDrawList* dl, ImVec2 tl, ImVec2 tr, ImVec2 br, ImVec2 bl, ImU32 top, ImU32 bot) {
@@ -1637,11 +1710,16 @@ void pitch_bg(ImDrawList* dl, ImVec2 p, float w, float h, float alpha) {
 }
 }  // namespace
 
-// The away kit when the two club colours are too alike to tell apart.
+// The user's pick, else the club colour; the away kit when the two are too
+// alike to tell apart.
 ImU32 App::kit_color(int t) const {
+  if (kit_set_[t]) {  // picked in the menu
+    const float* c = kit_rgb_[t];
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], 1.f));
+  }
   const ImU32 c = team_color(match_, t);
   if (t == 0 || !match_.teams_ok || !match_.team[1].alt_color) return c;
-  const ImU32 h = team_color(match_, 0);
+  const ImU32 h = kit_color(0);
   int d = 0;
   for (const int sh : {IM_COL32_R_SHIFT, IM_COL32_G_SHIFT, IM_COL32_B_SHIFT})
     d += std::abs(static_cast<int>((c >> sh) & 0xff) - static_cast<int>((h >> sh) & 0xff));
@@ -1973,6 +2051,7 @@ void App::draw_news(float cw) {
   const float fs = ImGui::GetFontSize();
   const TimeNs now = now_ns();
   float y = 18.f * dpi_ + fs + 28.f * dpi_;
+  if (check_prompt_ && check_left_ > 0.f) y = std::max(y, check_b_.y + 8.f * dpi_);
   if (banner_goal_ >= 0 && banner_goal_ < static_cast<int>(match_.goal_n) && layer(kLayerGoalBanner)) {
     const float el = static_cast<float>(now - banner_t0_) * 1e-9f;
     if (el >= goal_banner_s_) {
@@ -2843,37 +2922,48 @@ void App::demo_flow() {
 }
 
 // Menu: what the overlay shows.
+namespace {
+struct LayerItem {
+  const char* label;
+  std::uint32_t bit;
+  int group;  // 0 in play, 1 ball out of play
+  const char* tip;
+};
+constexpr LayerItem kLayerItems[] = {
+    {"Shots and key passes", kLayerEventPopups, 0, "A small note at the top when a shot or key pass is seen."},
+    {"Turnovers", kLayerTurnover, 0, "A note when the ball changes team."},
+    {"Cards and subs", kLayerBookings, 0, "A note at the top for each card and substitution."},
+    {"Goal banner", kLayerGoalBanner, 0, "Scorer, number and team after the scorebug's score changes."},
+    {"Flames", kLayerHeat, 0, "Pixel fire in the attacking team's colour as it nears the other goal."},
+    {"Auto-play moments", kLayerReplayAuto, 0, "Off: shots and key passes still go to the replay log."},
+    {"Lineups", kLayerLineup, 1, "Both starting XIs when the ball is out of play."},
+    {"Back lines", kLayerDefLine, 1, "How high each defence has stood, when the ball is out of play."},
+    {"Momentum", kLayerMomentum, 1, "Match momentum chart when the ball is out of play."},
+    {"Pass map", kLayerPassMap, 1, "Each team's passes as arrows, when the ball is out of play."},
+    {"Win probability", kLayerWinProb, 1,
+     "Each side's chance of winning, from the pre-match odds and the match so far, when the ball is out of play."},
+    {"League table", kLayerTable, 1, "The league table, live with the current score, when the ball is out of play."},
+};
+}  // namespace
+
+// One table cell per switch of the group. True when one changed (not stored).
+bool App::layer_cells(Config& cfg, int group) {
+  bool changed = false;
+  for (const LayerItem& it : kLayerItems) {
+    if (it.group != group) continue;
+    ImGui::TableNextColumn();
+    bool on = (cfg.layers & it.bit) != 0;
+    if (!ui::toggle(it.label, &on, it.tip)) continue;
+    cfg.layers = on ? cfg.layers | it.bit : cfg.layers & ~it.bit;
+    changed = true;
+  }
+  return changed;
+}
+
 void App::draw_layer_toggles(Config& cfg) {
-  struct Item {
-    const char* label;
-    std::uint32_t bit;
-    const char* tip;
-  };
-  static constexpr Item kItems[] = {
-      {"Shot / key pass pop-ups", kLayerEventPopups, "A sm_fs note at the top when a shot or key pass is seen."},
-      {"Turnover pop-up", kLayerTurnover, "A note when the ball changes team."},
-      {"Goal banner", kLayerGoalBanner, "Scorer, number and team after the scorebug's score changes."},
-      {"Flames", kLayerHeat, "Pixel fire in the attacking team's colour as it nears the other goal."},
-      {"Lineups", kLayerLineup, "Both starting XIs when the ball is out of play."},
-      {"Back lines", kLayerDefLine, "How high each defence has stood, when the ball is out of play."},
-      {"Momentum", kLayerMomentum, "Match momentum chart when the ball is out of play."},
-      {"Pass map", kLayerPassMap, "Each team's passes as arrows, when the ball is out of play."},
-      {"Auto-play key moments", kLayerReplayAuto, "Off: shots and key passes still go to the replay log."},
-      {"Card / sub pop-ups", kLayerBookings, "A note at the top for each card and substitution."},
-      {"Win probability", kLayerWinProb, "Each side's chance of winning, from the pre-match odds and the match so far, when the ball is out of play."},
-      {"League table", kLayerTable, "The league table, live with the current score, when the ball is out of play."},
-  };
   bool changed = false;
   if (ImGui::BeginTable("layers", 2)) {
-    for (const Item& it : kItems) {
-      ImGui::TableNextColumn();
-      bool on = (cfg.layers & it.bit) != 0;
-      if (ImGui::Checkbox(it.label, &on)) {
-        cfg.layers = on ? cfg.layers | it.bit : cfg.layers & ~it.bit;
-        changed = true;
-      }
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", it.tip);
-    }
+    for (int g = 0; g < 2; ++g) changed |= layer_cells(cfg, g);
     ImGui::EndTable();
   }
   if (changed) {
@@ -3216,6 +3306,13 @@ bool App::start_overlay_capture() {
     std::ofstream("profiles/window.txt") << last_window_title_;
   }
   seen_team_source_ = 0;
+  seen_named_ = false;
+  check_left_ = 0.f;
+  check_wait_ = false;
+  click_teams_ = false;
+  kit_set_[0] = kit_set_[1] = false;
+  match_ = {};
+  last_team_stats_ = {};
   seen_dir_ = false;
   flow_ = {};
   for (auto& p : popups_) p = {};
@@ -3225,8 +3322,9 @@ bool App::start_overlay_capture() {
   mm_heat_ok_ = false;
   dead_panel_ = -1;
   replay_clip_ = -1;
-  set_menu(true);  // the menu stays up after the start; Alt+T hides it
-  toast(hotkey_ok_ ? "GimmickFC is on. Alt+T hides and shows the menu." : "GimmickFC is on. The tray icon hides and shows the menu.",
+  set_menu(true);  // the menu stays up after the start until a click elsewhere
+  toast(hotkey_ok_ ? "GimmickFC is on. Click off the menu to hide it, Alt+T brings it back."
+                   : "GimmickFC is on. Click off the menu to hide it, the tray icon brings it back.",
         6.0);
   return true;
 }
@@ -3254,6 +3352,8 @@ void App::stop_capture(const char* why) {
   last_det_count_ = 0;
   mm_valid_ = false;
   calib_mode_ = false;
+  click_teams_ = false;
+  check_left_ = 0.f;
   set_view_interactive(false);
   ShowWindow(view_hwnd_, SW_HIDE);
   status_ = why ? why : "";
@@ -3478,7 +3578,8 @@ void App::draw_match() {
     }
     ImGui::PopID();
   }
-  if (ImGui::Button("confirm teams") && pick_id_[0] && pick_id_[1]) {
+  if (ui::button("Use these teams", ui::Kind::Accent, ImVec2(0, 0), "Set the match by hand from the two teams picked above.") &&
+      pick_id_[0] && pick_id_[1]) {
     ServiceCmd c;
     c.kind = ServiceCmd::Kind::SetTeams;
     std::snprintf(c.date, sizeof(c.date), "%s", date_buf_);
@@ -3487,16 +3588,18 @@ void App::draw_match() {
     services_->post(c);
   }
   ImGui::SameLine();
-  if (ImGui::Button("refresh lineup")) {
+  if (ui::button("Refresh lineup", ui::Kind::Normal, ImVec2(0, 0))) {
     ServiceCmd c;
     c.kind = ServiceCmd::Kind::Refresh;
     services_->post(c);
   }
   ImGui::SameLine();
-  if (ImGui::Button("clear")) {
+  if (ui::button("Clear names, search again", ui::Kind::Normal, ImVec2(0, 0),
+                 "Forget the two teams and read them from the scorebug again.")) {
     ServiceCmd c;
     c.kind = ServiceCmd::Kind::ClearTeams;
     services_->post(c);
+    pick_id_[0] = pick_id_[1] = 0;
   }
 
   ImGui::Separator();
@@ -3737,86 +3840,129 @@ void App::draw_bookings() {
     ImGui::TextDisabled("A \"Red Card\" or \"Yellow Card\" caption read near the scorebug, with a player's name, adds that card.");
 }
 
-// Home tab: the half, instant replay, and a card in one click.
+// Home tab: the half, instant replay, a card in one click, and the stats reset.
 void App::draw_match_controls() {
-  ImGui::SeparatorText("Match");
   const ImGuiStyle& st = ImGui::GetStyle();
-  const float avail = ImGui::GetContentRegionAvail().x;
   const int half = pipe_->half.load(std::memory_order_relaxed);
-  auto lit = [&](bool on, ImVec4 col, ImVec4 text) {
-    if (!on) return 0;
-    ImGui::PushStyleColor(ImGuiCol_Button, col);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col.x * 1.1f, col.y * 1.1f, col.z * 1.1f, 1.f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(col.x * 0.9f, col.y * 0.9f, col.z * 0.9f, 1.f));
-    ImGui::PushStyleColor(ImGuiCol_Text, text);
-    return 4;
-  };
-  const ImVec4 green(0.16f, 0.72f, 0.42f, 1.f), dark(0.03f, 0.08f, 0.05f, 1.f);
-  const float hw = (avail - 3.f * st.ItemSpacing.x) * 0.2f;
-  for (int h = 1; h <= 2; ++h) {
-    if (h == 2) ImGui::SameLine();
-    const int n = lit(half == h, green, dark);
-    if (ImGui::Button(h == 1 ? "1st half" : "2nd half", ImVec2(hw, 0)) && half != h) {
-      UiCommand c;
-      c.type = CmdType::SetHalf;
-      c.u8a = static_cast<std::uint8_t>(h);
-      push_cmd(c);
-      toast(h == 2 ? "Second half: the teams have swapped ends." : "First half: the teams are back at their first ends.");
-    }
-    ImGui::PopStyleColor(n);
+  const float gap = st.ItemSpacing.x, bh = 34.f * dpi_;
+  ui::card_begin("##matchcard", "MATCH");
+  if (ui::flip_switch("##half", "1st half", "2nd half", half == 2 ? 1 : 0, ImVec2(228.f * dpi_, bh),
+                      "The half being played. Flipping it swaps which way each team attacks. Found by itself at the break.")) {
+    UiCommand c;
+    c.type = CmdType::SetHalf;
+    c.u8a = static_cast<std::uint8_t>(half == 2 ? 1 : 2);
+    push_cmd(c);
+    toast(half == 2 ? "First half: the teams are back at their first ends." : "Second half: the teams have swapped ends.");
   }
-  ImGui::SetItemTooltip("The half being played. Changing it swaps which way each team attacks. Found by itself at the break.");
   ImGui::SameLine();
   {
     // Half time: stats pause (half time analysis replays stay out) and the
     // 2nd half is set; they resume here, or once the 2nd half clock runs.
     const bool paused = pipe_->stats_paused.load(std::memory_order_relaxed);
-    const int n = lit(paused, ImVec4(0.95f, 0.66f, 0.18f, 1.f), dark);
-    if (ImGui::Button(paused ? "Resume stats" : "Half time", ImVec2(hw, 0))) {
+    if (ui::button(paused ? "Resume stats" : "Half time", paused ? ui::Kind::Accent : ui::Kind::Normal, ImVec2(130.f * dpi_, bh),
+                   paused ? "Stats are paused for half time. Click to start reading them again now."
+                          : "Pauses stats so half time replays are not counted, and sets the 2nd half. "
+                            "They start again when the clock runs past 45 minutes, or when you click Resume.")) {
       UiCommand c;
       c.type = CmdType::HalfTime;
       c.u8a = paused ? 0 : 1;
       push_cmd(c);
       toast(paused ? "Stats running again." : "Half time: stats paused until the second half clock runs.");
     }
-    ImGui::PopStyleColor(n);
-    ImGui::SetItemTooltip(paused ? "Stats are paused for half time. Click to start reading them again now."
-                                 : "Pauses stats so half time replays are not counted, and sets the 2nd half. "
-                                   "They start again when the clock runs past 45 minutes, or when you click Resume.");
   }
   ImGui::SameLine();
   const bool showing = big_replay_ || big_wait_;
-  const int n = lit(!showing, green, dark);
   const char* label = showing ? "Close replay" : replay_key_ok_ ? "Instant replay  (Alt+R)" : "Instant replay";
-  if (ImGui::Button(label, ImVec2(-1, 0))) instant_replay();
-  ImGui::PopStyleColor(n);
-  ImGui::SetItemTooltip("The last few seconds, big in the middle of the picture, until you close it.");
+  if (ui::button(label, showing ? ui::Kind::Normal : ui::Kind::Accent, ImVec2(-1, bh),
+                 "The last few seconds, big in the middle of the picture, until you close it."))
+    instant_replay();
 
   // One click: a card for a team; name the player in the Match tab.
-  const float cw = (avail - 4.f * st.ItemSpacing.x) / 5.f;
-  char label2[32];
-  for (int sd = 0; sd < 2; ++sd)
+  ImGui::Spacing();
+  const float cw = 86.f * dpi_, fs = ImGui::GetFontSize();
+  for (int sd = 0; sd < 2; ++sd) {
+    if (sd) ImGui::SameLine(0.f, 2.f * gap);
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushFont(bold_font());
+    ImGui::TextUnformatted(code(sd));
+    ImGui::PopFont();
     for (std::uint8_t col = kCardYellow; col <= kCardRed; ++col) {
-      if (sd || col != kCardYellow) ImGui::SameLine();
+      ImGui::SameLine(0.f, 0.7f * gap);
       ImGui::PushID(sd * 4 + col);
-      const int k = col == kCardRed ? lit(true, ImVec4(0.85f, 0.14f, 0.18f, 1.f), ImVec4(1.f, 1.f, 1.f, 1.f))
-                                    : lit(true, ImVec4(0.96f, 0.79f, 0.15f, 1.f), ImVec4(0.1f, 0.08f, 0.f, 1.f));
-      std::snprintf(label2, sizeof(label2), "%s %s", code(sd), col == kCardRed ? "red" : "yellow");
-      if (ImGui::Button(label2, ImVec2(cw, 0))) {
+      if (ui::button(col == kCardRed ? "      Red" : "      Yellow", ui::Kind::Normal, ImVec2(cw, 0),
+                     "Give this team a card. You can name the player in the Match tab.")) {
         post_card(sd, -1, col);
         toast(std::string(col == kCardRed ? "Red" : "Yellow") + " card for " + code(sd) +
               ". Name the player in the Match tab if you like.", 3.0);
       }
-      ImGui::PopStyleColor(k);
+      const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+      card_rect(ImGui::GetWindowDrawList(), ImVec2(a.x + 12.f * dpi_, 0.5f * (a.y + b.y) - 0.45f * fs), 0.9f * fs, col);
       ImGui::PopID();
     }
-  ImGui::SameLine();
-  if (ImGui::Button("Undo", ImVec2(-1, 0)) && services_) {
+  }
+  ImGui::SameLine(0.f, 2.f * gap);
+  if (ui::button("Undo card", ui::Kind::Quiet, ImVec2(-1, 0), "Remove the last card or substitution you added.") && services_) {
     ServiceCmd c;
     c.kind = ServiceCmd::Kind::UndoBooking;
     services_->post(c);
   }
-  ImGui::SetItemTooltip("Remove the last card or substitution you added.");
+
+  ImGui::Spacing();
+  ImGui::AlignTextToFramePadding();
+  const TeamStats& ts = last_team_stats_;
+  ImGui::TextDisabled("Counted so far: %u passes, %u shots, %u key passes", ts.passes[0] + ts.passes[1], ts.shots[0] + ts.shots[1],
+                      ts.key_passes[0] + ts.key_passes[1]);
+  const float rw = 130.f * dpi_;
+  ImGui::SameLine(ImGui::GetContentRegionMax().x - rw);
+  if (ui::button("Reset stats", ui::Kind::Danger, ImVec2(rw, 0), "Start every stat again from zero. Asks first."))
+    ImGui::OpenPopup("Reset stats?");
+  draw_reset_modal();
+  ui::card_end();
+}
+
+void App::draw_reset_modal() {
+  const ImVec2 full = ImGui::GetIO().DisplaySize;
+  ImGui::SetNextWindowPos(ImVec2(0.5f * full.x, 0.45f * full.y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::SetNextWindowSize(ImVec2(400.f * dpi_, 0.f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.f * dpi_, 18.f * dpi_));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.f * dpi_);  // a modal takes the window's, not the popup's
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
+  ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 36));
+  ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(6, 7, 9, 170));
+  if (ImGui::BeginPopupModal("Reset stats?", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove)) {
+    ImGui::PushFont(menu_fonts_.title ? menu_fonts_.title : ImGui::GetFont());
+    ImGui::TextUnformatted("Reset the stats?");
+    ImGui::PopFont();
+    ImGui::Spacing();
+    ImGui::TextWrapped("Possession, passes, shots, xG, ratings, momentum and the pass map all start again from zero. This can't be undone.");
+    ImGui::PushStyleColor(ImGuiCol_Text, ui::kInkDim);
+    ImGui::TextWrapped("The score, goals, cards, teams and saved replays stay.");
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0, 6.f * dpi_));
+    const float w = 0.5f * (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x), h = 36.f * dpi_;
+    if (ui::button("Keep them", ui::Kind::Normal, ImVec2(w, h))) ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    if (ui::button("Yes, reset", ui::Kind::Danger, ImVec2(w, h))) {
+      UiCommand c;
+      c.type = CmdType::ResetStats;
+      push_cmd(c);
+      // The pipeline answers on its next frame; a paused video has none.
+      last_team_stats_ = {};
+      const FlowSnapshot was = flow_;
+      flow_ = {};
+      flow_.cur_bin = was.cur_bin;
+      flow_.half2_bin = was.half2_bin;
+      flow_.goal_n = was.goal_n;
+      std::copy(std::begin(was.goals), std::end(was.goals), std::begin(flow_.goals));
+      std::memset(wp_hist_, 0, sizeof(wp_hist_));
+      toast("Stats reset. Counting from zero.");
+      ImGui::CloseCurrentPopup();
+    }
+    if (drop_popups_) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(3);
 }
 
 // M13 validation: our team stats beside the provider's post-match numbers.
@@ -3901,16 +4047,31 @@ void App::set_view_interactive(bool on) {
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
-// The overlay takes clicks while the menu is open (team and calibration
-// clicks) and while the big replay is up (a click anywhere closes it).
+// The overlay takes clicks while the menu is open (a click hides it, or sets a
+// team or landmark), while the big replay is up (a click anywhere closes it),
+// and under the cursor when that is on the team check's prompt.
 void App::update_view_input() {
-  if (shell()) set_view_interactive(pipe_ != nullptr && (menu_open_ || (replay_clip_ >= 0 && cur_big_)));
+  if (!shell()) return;
+  bool on = pipe_ != nullptr && (menu_open_ || (replay_clip_ >= 0 && cur_big_));
+  if (!on && pipe_ && check_prompt_ && check_left_ > 0.f) {
+    POINT c{};
+    GetCursorPos(&c);
+    ScreenToClient(view_hwnd_, &c);
+    on = in_team_check(static_cast<float>(c.x), static_cast<float>(c.y));
+  }
+  // Not between a press and its release: the player would get half a click.
+  if (!on && view_interactive_ && GetCapture() == view_hwnd_) return;
+  set_view_interactive(on);
 }
 
-void App::set_menu(bool open) {
+void App::set_menu(bool open, bool refocus) {
   if (!shell() || !control_hwnd_) return;
   menu_open_ = open;
-  if (!open) calib_mode_ = false;
+  view_dismiss_ = false;
+  if (!open) {
+    calib_mode_ = false;
+    drop_popups_ = true;
+  }
   update_view_input();
   if (open) {
     profiles_.clear();
@@ -3922,10 +4083,40 @@ void App::set_menu(bool open) {
     place_menu();
     ShowWindow(control_hwnd_, SW_SHOW);
     SetForegroundWindow(control_hwnd_);
+    mouse_pressed();  // forget presses from before it opened
   } else {
     ShowWindow(control_hwnd_, SW_HIDE);
-    if (pipe_ && selected_ && IsWindow(selected_)) SetForegroundWindow(selected_);
+    if (refocus && pipe_ && selected_ && IsWindow(selected_)) SetForegroundWindow(selected_);
   }
+}
+
+bool App::mouse_pressed() {
+  bool hit = false;
+  for (int i = 0; i < 2; ++i) {
+    const SHORT k = GetAsyncKeyState(i == 0 ? VK_LBUTTON : VK_RBUTTON);
+    const bool down = (k & 0x8000) != 0;
+    hit |= (down && !mouse_down_[i]) || (k & 1) != 0;  // the low bit: a tap between two frames
+    mouse_down_[i] = down;
+  }
+  return hit;
+}
+
+// Live: a press on any other window hides the menu. (On the video the overlay
+// takes the click, see on_view_click, so it never pauses the stream.)
+void App::dismiss_on_outside_click() {
+  if (!shell() || !menu_open_ || !pipe_ || !mouse_pressed() || calib_mode_ || menu_drag_) return;
+  POINT c{};
+  GetCursorPos(&c);
+  const HWND at = GetAncestor(WindowFromPoint(c), GA_ROOT);
+  if (!at || at == control_hwnd_ || at == view_hwnd_) return;
+  dismissed_t_ = now_ns();
+  set_menu(false, false);  // the clicked window keeps the keyboard
+}
+
+void App::on_view_up() {
+  if (!view_dismiss_) return;
+  view_dismiss_ = false;
+  if (menu_open_) set_menu(false);
 }
 
 void App::on_close() {
@@ -3934,6 +4125,8 @@ void App::on_close() {
 }
 
 void App::on_tray(LPARAM lp) {
+  // The press on the tray icon has just hidden an open menu: leave it hidden.
+  if (lp == WM_LBUTTONUP && !menu_open_ && now_ns() - dismissed_t_ < 600000000LL) return;
   if (lp == WM_LBUTTONUP) toggle_menu();
   else if (lp == WM_RBUTTONUP) tray_popup(control_hwnd_, pipe_ != nullptr);
 }
@@ -3956,16 +4149,20 @@ void App::place_menu() {
   if (pipe_ && selected_ && IsWindow(selected_)) {
     if (FAILED(DwmGetWindowAttribute(selected_, DWMWA_EXTENDED_FRAME_BOUNDS, &area, sizeof(area))))
       GetWindowRect(selected_, &area);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(selected_, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT& wk = mi.rcWork;
+    menu_max_h_ = static_cast<float>(std::max<long>(200, wk.bottom - wk.top - 2 * m));
     x = std::max<int>(area.left + m, area.right - w - m);
     y = area.top + m;
-    if (menu_moved_) {
-      // Where the user dragged it, from the stream's top-right, kept on its monitor.
-      MONITORINFO mi{};
-      mi.cbSize = sizeof(mi);
-      GetMonitorInfoW(MonitorFromWindow(selected_, MONITOR_DEFAULTTONEAREST), &mi);
-      x = std::clamp<int>(area.right + menu_off_.x, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - w));
-      y = std::clamp<int>(area.top + menu_off_.y, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - 60));
+    if (menu_moved_) {  // where the user dragged it, from the stream's top-right
+      x = area.right + menu_off_.x;
+      y = area.top + menu_off_.y;
     }
+    // All of it on the stream's monitor.
+    x = std::clamp<int>(x, wk.left, std::max<int>(wk.left, wk.right - w));
+    y = std::clamp<int>(y, wk.top, std::max<int>(wk.top, wk.bottom - h));
   } else {
     RECT now{};
     GetWindowRect(control_hwnd_, &now);
@@ -3989,6 +4186,11 @@ void App::on_view_click(int x, int y, bool right) {
   if (!pipe_ || !have_frame_ || view_scale_ <= 0.f) return;
   if (cur_big_ && replay_clip_ >= 0) {
     big_replay_ = false;  // a click anywhere, on the big replay or off it, closes it
+    return;
+  }
+  if (in_team_check(static_cast<float>(x), static_cast<float>(y)) || !menu_open_) return;  // the prompt's own click
+  if (!menu_mode()) {
+    view_dismiss_ = true;  // hides on release, so the player under it never sees the click
     return;
   }
   const float fx = (static_cast<float>(x) - view_ox_) / view_scale_;
@@ -4028,8 +4230,8 @@ void App::on_view_click(int x, int y, bool right) {
   cmd.u8a = right ? 2 : 1;
   cmd.u16a = static_cast<std::uint16_t>(last_dets_[best].track_id);
   push_cmd(cmd);
-  char msg[64];
-  std::snprintf(msg, sizeof(msg), "Player #%u is now team %s.", static_cast<unsigned>(cmd.u16a), right ? "B" : "A");
+  char msg[96];
+  std::snprintf(msg, sizeof(msg), "Player #%u now plays for %s.", static_cast<unsigned>(cmd.u16a), team_name(right ? 1 : 0));
   toast(msg, 2.5);
 }
 
@@ -4042,15 +4244,6 @@ bool accent_button(const char* label, const ImVec2& size) {
   const bool hit = ImGui::Button(label, size);
   ImGui::PopStyleColor(4);
   return hit;
-}
-
-void status_dot(bool ok) {
-  const float r = ImGui::GetFontSize() * 0.22f;
-  const ImVec2 p = ImGui::GetCursorScreenPos();
-  ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetFontSize() * 0.55f), r,
-                                              ok ? IM_COL32(46, 200, 110, 255) : IM_COL32(240, 170, 40, 255));
-  ImGui::Dummy(ImVec2(2.f * r, ImGui::GetFontSize()));
-  ImGui::SameLine();
 }
 
 std::string clip_text(const std::string& s, std::size_t n) {
@@ -4070,9 +4263,9 @@ void App::draw_start_card() {
   }
   ImGui::BeginGroup();
   if (logo_full_.ok()) ImGui::Dummy(ImVec2(0.f, 6.f * dpi_));
-  if (title_font_) ImGui::PushFont(title_font_);
+  if (menu_fonts_.title) ImGui::PushFont(menu_fonts_.title);
   ImGui::TextUnformatted("GimmickFC");
-  if (title_font_) ImGui::PopFont();
+  if (menu_fonts_.title) ImGui::PopFont();
   ImGui::TextDisabled("Live stats and tracking over any football stream.");
   ImGui::EndGroup();
   ImGui::Spacing();
@@ -4145,16 +4338,23 @@ void App::draw_start_card() {
   if (ImGui::SmallButton("Quit")) quit_ = true;
 }
 
-void App::draw_live_card() {
-  Config cfg = pipe_->config().load();
-  const char* win = last_window_title_.c_str();
-  if (title_font_) ImGui::PushFont(title_font_);
+// Logo, name, what is being watched, and the grip that moves the menu.
+void App::draw_menu_header() {
+  if (logo_full_.ok()) {
+    const float lh = 36.f * dpi_, lw = lh * static_cast<float>(logo_full_.w) / static_cast<float>(logo_full_.h);
+    ImGui::Image(reinterpret_cast<ImTextureID>(logo_full_.pick(lh)), ImVec2(lw, lh));
+    ImGui::SameLine(0.f, 8.f * dpi_);
+  }
+  if (menu_fonts_.title) ImGui::PushFont(menu_fonts_.title);
   ImGui::TextUnformatted("GimmickFC");
-  if (title_font_) ImGui::PopFont();
+  if (menu_fonts_.title) ImGui::PopFont();
+  ImGui::SameLine(0.f, 14.f * dpi_);
+  ImGui::BeginGroup();
+  ImGui::Dummy(ImVec2(0.f, 0.f));
+  ui::status(true, "Live");
   ImGui::SameLine();
-  ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * dpi_);
-  status_dot(true);
-  ImGui::TextDisabled("Live  %s", clip_text(win, 24).c_str());
+  ImGui::TextDisabled("%s", clip_text(last_window_title_, 34).c_str());
+  ImGui::EndGroup();
   {
     // Grip: drag to move the menu off whatever it covers; double-click docks it again.
     const float gs = ImGui::GetFontSize() * 1.4f;
@@ -4204,165 +4404,447 @@ void App::draw_live_card() {
       std::filesystem::remove("profiles/menu_pos.txt", ec);
     }
   }
+}
 
-  if (ImGui::BeginTabBar("pages")) {
-    if (ImGui::BeginTabItem("Home")) {
-      const bool named = match_.teams_ok != 0;
-      const char* na = named ? match_.team[0].name : "Team A";
-      const char* nb = named ? match_.team[1].name : "Team B";
-      const std::uint8_t src = pipe_->team_source.load(std::memory_order_relaxed);
-      const bool dir = pipe_->dir_found.load(std::memory_order_relaxed);
-      ImGui::Spacing();
-      {
-        // Same colours as the boxes.
-        const float s = ImGui::GetFontSize() * 0.7f;
-        auto chip = [&](ImU32 col, const char* name) {
-          const ImVec2 p = ImGui::GetCursorScreenPos();
-          const float y = p.y + 0.5f * (ImGui::GetFontSize() - s) + 1.f;
-          ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, y), ImVec2(p.x + s, y + s), col, 3.f * dpi_);
-          ImGui::Dummy(ImVec2(s, ImGui::GetFontSize()));
-          ImGui::SameLine();
-          ImGui::TextUnformatted(name);
-        };
-        chip(kit_color(0), na);
-        ImGui::SameLine();
-        ImGui::TextDisabled(" vs ");
-        ImGui::SameLine();
-        chip(kit_color(1), nb);
+// A tab's page: as tall as its content, up to what the screen has room for,
+// then it scrolls. The header, tabs and footer stay put.
+bool App::body_begin(const char* id, float& h, float min_h) {
+  const float cap = std::max(160.f * dpi_, menu_max_h_ - ImGui::GetCursorPosY() - 74.f * dpi_);
+  const float want = std::max(h, min_h);
+  return ImGui::BeginChild(id, ImVec2(0, std::min(want, cap)), ImGuiChildFlags_None,
+                           want > cap ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoScrollbar);
+}
+
+void App::body_end(float& h) {
+  h = std::ceil(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + 1.f);
+  ImGui::EndChild();
+}
+
+// Pick a team's colour: automatic, a common kit colour, or any other.
+void App::draw_kit_popup(int t) {
+  static constexpr std::uint32_t kSwatch[] = {0xE0242Eu, 0x8C1D2Fu, 0xF26B21u, 0xF7C61Eu, 0x3FB950u, 0x0F7A4Au, 0x14B8A6u, 0x7CC4F2u,
+                                              0x2F81F7u, 0x1B3FA0u, 0x6F42C1u, 0xE879B9u, 0xF5F6F8u, 0x9AA3AFu, 0x6B4A2Bu, 0x17191Eu};
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f * dpi_, 12.f * dpi_));
+  if (ImGui::BeginPopup("kit")) {
+    ImGui::PushFont(bold_font());
+    ImGui::Text("Colour for %s", team_name(t));
+    ImGui::PopFont();
+    const float sw = 26.f * dpi_, sp = 6.f * dpi_, w = 8.f * sw + 7.f * sp;
+    if (ui::button(kit_set_[t] ? "Back to automatic" : "Automatic  (in use)", kit_set_[t] ? ui::Kind::Accent : ui::Kind::Quiet,
+                   ImVec2(w, 0), "The club's colour from the match data, or blue and red until the teams are known."))
+      kit_set_[t] = false;
+    float rgb[3];
+    const ImVec4 now = ImGui::ColorConvertU32ToFloat4(kit_color(t));
+    rgb[0] = now.x, rgb[1] = now.y, rgb[2] = now.z;
+    if (kit_set_[t]) std::copy(kit_rgb_[t], kit_rgb_[t] + 3, rgb);
+    bool set = false;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(sp, sp));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.5f * sw);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.f);
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 70));  // the dark ones show too
+    for (int i = 0; i < static_cast<int>(std::size(kSwatch)); ++i) {
+      const std::uint32_t c = kSwatch[i];
+      const ImVec4 v(static_cast<float>((c >> 16) & 0xff) / 255.f, static_cast<float>((c >> 8) & 0xff) / 255.f,
+                     static_cast<float>(c & 0xff) / 255.f, 1.f);
+      if (i % 8) ImGui::SameLine();
+      ImGui::PushID(i);
+      if (ImGui::ColorButton("##s", v, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, ImVec2(sw, sw))) {
+        rgb[0] = v.x, rgb[1] = v.y, rgb[2] = v.z;
+        set = true;
       }
-      static constexpr const char* kSource[] = {"Finding the two kits (needs a few seconds of wide play)",
-                                                "Kits found from the shirts", "Kits from the match data",
-                                                "Kits set by your click"};
-      status_dot(src != 0);
-      ImGui::TextUnformatted(kSource[src < 4 ? src : 0]);
-      const bool dir_user = pipe_->dir_by_user.load(std::memory_order_relaxed) != 0;
-      status_dot(dir || dir_user);
-      ImGui::Text("%s attacks %s%s", na, pipe_->attack_dir.load() > 0 ? "right  >" : "left  <",
-                  dir_user ? "  (set by you)" : dir ? "" : "  (not sure yet)");
-      status_dot(last_pitch_valid_ != 0);
-      ImGui::TextUnformatted(last_pitch_valid_ ? "Pitch lines locked" : "Looking for the pitch lines");
-      ImGui::Spacing();
-      const float bw = (ImGui::GetContentRegionAvail().x - 2.f * ImGui::GetStyle().ItemSpacing.x) / 3.f;
+      ImGui::PopID();
+    }
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+    ImGui::SetNextItemWidth(w);
+    set |= ImGui::ColorPicker3("##pick", rgb, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoSmallPreview |
+                                                  ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_DisplayHex |
+                                                  ImGuiColorEditFlags_NoOptions);
+    if (set) {
+      std::copy(rgb, rgb + 3, kit_rgb_[t]);
+      kit_set_[t] = true;
+    }
+    if (drop_popups_) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+  ImGui::PopStyleVar();
+}
+
+// One side: its shirt, name and way of attack. The whole tile opens the colours.
+void App::draw_team_tile(int t, float w, float h) {
+  ImGui::PushID(t);
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  if (ImGui::InvisibleButton("tile", ImVec2(w, h))) ImGui::OpenPopup("kit");
+  const bool hot = ImGui::IsItemHovered();
+  if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+  ImGui::SetItemTooltip("Click to choose the colour %s has on the boxes, map and charts.", team_name(t));
+  auto* dl = ImGui::GetWindowDrawList();
+  const ImU32 col = kit_color(t);
+  const float r = 9.f * dpi_, fs = ImGui::GetFontSize();
+  const ImVec2 q(p.x + w, p.y + h);
+  dl->AddRectFilled(p, q, hot ? IM_COL32(50, 56, 66, 255) : IM_COL32(39, 43, 51, 255), r);
+  dl->AddRectFilled(p, ImVec2(p.x + 5.f * dpi_, q.y), col, r, ImDrawFlags_RoundCornersLeft);
+  dl->AddRect(p, q, IM_COL32(255, 255, 255, hot ? 50 : 18), r);
+  ui::shirt(dl, ImVec2(p.x + 35.f * dpi_, p.y + 0.5f * h), 36.f * dpi_, col);
+  const float tx = p.x + 64.f * dpi_, tw = q.x - tx - 10.f * dpi_;
+  ui::text_fit(dl, bold_font(), fs, ImVec2(tx, p.y + 0.5f * h - fs - 3.f * dpi_), tw, ui::kInk, team_name(t));
+  const bool right = (pipe_->attack_dir.load(std::memory_order_relaxed) > 0) == (t == 0);
+  const float y2 = p.y + 0.5f * h + 3.f * dpi_, sfs = 0.88f * fs;
+  ui::arrow_icon(dl, ImVec2(tx + 7.f * dpi_, y2 + 0.55f * sfs), 13.f * dpi_, right, ui::kInkDim);
+  dl->AddText(ImGui::GetFont(), sfs, ImVec2(tx + 20.f * dpi_, y2), ui::kInkDim, right ? "attacks right" : "attacks left");
+  // The colour itself, as a chip that reads as a control.
+  const char* lab = kit_set_[t] ? "Custom" : "Colour";
+  const ImVec2 ls = ImGui::GetFont()->CalcTextSizeA(sfs, FLT_MAX, 0.f, lab);
+  const float cw = ls.x + 30.f * dpi_, ch = sfs + 6.f * dpi_;
+  const ImVec2 c0(q.x - cw - 9.f * dpi_, y2 - 2.f * dpi_);
+  if (c0.x > tx + 105.f * dpi_) {
+    dl->AddRectFilled(c0, ImVec2(c0.x + cw, c0.y + ch), IM_COL32(20, 23, 28, 255), 0.5f * ch);
+    dl->AddCircleFilled(ImVec2(c0.x + 0.5f * ch + 1.f, c0.y + 0.5f * ch), 0.3f * ch, col);
+    dl->AddCircle(ImVec2(c0.x + 0.5f * ch + 1.f, c0.y + 0.5f * ch), 0.3f * ch, IM_COL32(255, 255, 255, 90));
+    dl->AddText(ImGui::GetFont(), sfs, ImVec2(c0.x + 22.f * dpi_, c0.y + 3.f * dpi_), ui::kInkDim, lab);
+  }
+  ImGui::SetNextWindowPos(ImVec2(p.x, q.y + 6.f * dpi_), ImGuiCond_Appearing);
+  draw_kit_popup(t);
+  ImGui::PopID();
+}
+
+void App::draw_teams_card() {
+  const std::uint8_t src = pipe_->team_source.load(std::memory_order_relaxed);
+  const bool dir_user = pipe_->dir_by_user.load(std::memory_order_relaxed) != 0;
+  const bool dir = pipe_->dir_found.load(std::memory_order_relaxed);
+  ui::card_begin("##teamscard", "TEAMS");
+  const float gap = 8.f * dpi_, mid = 92.f * dpi_, h = 66.f * dpi_;
+  const float w = std::floor(0.5f * (ImGui::GetContentRegionAvail().x - mid - 2.f * gap));
+  UiCommand c;
+  draw_team_tile(0, w, h);
+  ImGui::SameLine(0.f, gap);
+  if (ui::button("##switch", ui::Kind::Accent, ImVec2(mid, h), "The names are on the wrong players: switch the two teams.")) {
+    c.type = CmdType::SwapTeams;
+    push_cmd(c);
+    start_team_check(false);  // show the result on the video
+  }
+  {
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    const ImVec2 ts = ImGui::CalcTextSize("Switch");
+    auto* dl = ImGui::GetWindowDrawList();
+    ui::swap_icon(dl, ImVec2(0.5f * (a.x + b.x), a.y + 0.36f * h), 24.f * dpi_, IM_COL32(8, 20, 13, 255));
+    dl->AddText(ImVec2(0.5f * (a.x + b.x - ts.x), b.y - ts.y - 7.f * dpi_), IM_COL32(8, 20, 13, 255), "Switch");
+  }
+  ImGui::SameLine(0.f, gap);
+  draw_team_tile(1, w, h);
+
+  static constexpr const char* kSource[] = {"Finding the kits", "Kits from the shirts", "Kits from match data", "Kits set by you"};
+  ImGui::Spacing();
+  ui::status(src != 0, kSource[src < 4 ? src : 0]);
+  if (src == 0) ImGui::SetItemTooltip("Needs a few seconds of wide play.");
+  ImGui::SameLine(0.f, 18.f * dpi_);
+  ui::status(match_.teams_ok != 0, match_.teams_ok ? "Names found" : "Reading the names");
+  ImGui::SameLine(0.f, 18.f * dpi_);
+  ui::status(dir || dir_user, dir_user ? "Direction set by you" : dir ? "Direction found" : "Direction not sure");
+  ImGui::SameLine(0.f, 18.f * dpi_);
+  ui::status(last_pitch_valid_ != 0, last_pitch_valid_ ? "Pitch locked" : "Finding the pitch");
+  ImGui::Spacing();
+
+  const float bw = std::floor((ImGui::GetContentRegionAvail().x - 2.f * ImGui::GetStyle().ItemSpacing.x) / 3.f);
+  if (ui::button("Flip direction", ui::Kind::Normal, ImVec2(bw, 0), "The arrows point the wrong way: turn both teams round.")) {
+    c.type = CmdType::ApplyAttackDir;
+    c.u8a = static_cast<std::uint8_t>(pipe_->attack_dir.load() > 0 ? 0 : 1);
+    push_cmd(c);
+  }
+  ImGui::SameLine();
+  if (ui::button("Find kits again", ui::Kind::Normal, ImVec2(bw, 0), "Forget the two shirt colours and find them again.")) {
+    c.type = CmdType::AutoTeams;
+    push_cmd(c);
+    toast("Looking for the kits again.");
+  }
+  ImGui::SameLine();
+  if (ui::button("Clear names, search again", ui::Kind::Normal, ImVec2(bw, 0),
+                 "Wrong match? Forget the two team names, score and lineups, and read them from the scorebug again.") &&
+      services_) {
+    ServiceCmd sc;
+    sc.kind = ServiceCmd::Kind::ClearTeams;
+    services_->post(sc);
+    pick_id_[0] = pick_id_[1] = 0;
+    toast("Names cleared. Reading the scorebug for the teams again.");
+  }
+  ui::card_end();
+}
+
+void App::draw_display_card(Config& cfg) {
+  ui::card_begin("##displaycard", "SHOW ON THE VIDEO");
+  bool boxes = cfg.show_boxes != 0, mini = cfg.mini_replay != 0;
+  bool hide_map = cfg.minimap_dead_mode == static_cast<std::uint8_t>(MinimapDeadMode::Hide);
+  bool hide_uncal = cfg.minimap_uncal_mode == static_cast<std::uint8_t>(MinimapUncalMode::Hide);
+  int speed = cfg.minimap_speed;
+  bool changed = false;
+  auto columns = [&](const char* id, auto cells) {
+    if (!ImGui::BeginTable(id, 3, ImGuiTableFlags_SizingStretchSame)) return;
+    cells();
+    ImGui::EndTable();
+  };
+  columns("##play", [&] {
+    ImGui::TableNextColumn();
+    changed |= ui::toggle("Player boxes", &boxes, "A box in the team's colour round every player, all the time.");
+    ImGui::TableNextColumn();
+    changed |= ui::toggle("Mini replay", &mini, "Shots and key passes again at half speed, in the corner.");
+    changed |= layer_cells(cfg, 0);
+  });
+  ImGui::Spacing();
+  ui::caption("WHEN THE BALL IS OUT OF PLAY");
+  columns("##dead", [&] { changed |= layer_cells(cfg, 1); });
+  ImGui::Spacing();
+  ui::caption("MINIMAP");
+  columns("##map", [&] {
+    ImGui::TableNextColumn();
+    changed |= ui::toggle("Hide when paused", &hide_map, "On a dead ball the minimap goes away instead of freezing.");
+    ImGui::TableNextColumn();
+    changed |= ui::toggle("Hide until ready", &hide_uncal,
+                          "Off: the minimap shows the GimmickFC logo, its ball spinning while the pitch is being found. On: no "
+                          "minimap until then.");
+    ImGui::TableNextColumn();
+    ImGui::SetNextItemWidth(-1);
+    changed |= ImGui::SliderInt("##mapspeed", &speed, 1, 20, "heat speed %d");
+    ImGui::SetItemTooltip("How fast the minimap's territory heat follows play. Low: slow, smooth drift. High: reacts at once.");
+  });
+  if (changed) {
+    cfg.show_boxes = boxes ? 1 : 0;
+    cfg.mini_replay = mini ? 1 : 0;
+    cfg.minimap_dead_mode = static_cast<std::uint8_t>(hide_map ? MinimapDeadMode::Hide : MinimapDeadMode::Freeze);
+    cfg.minimap_uncal_mode = static_cast<std::uint8_t>(hide_uncal ? MinimapUncalMode::Hide : MinimapUncalMode::Logo);
+    cfg.minimap_speed = static_cast<std::uint8_t>(std::clamp(speed, 1, 20));
+    ++cfg.version;
+    pipe_->config().store(cfg);
+  }
+  ui::card_end();
+}
+
+void App::draw_home(Config& cfg) {
+  draw_teams_card();
+  draw_match_controls();
+  draw_display_card(cfg);
+}
+
+void App::draw_advanced(Config& cfg) {
+  ui::card_begin("##clickcard", "FIX A PLAYER'S TEAM");
+  if (ui::toggle("Click players on the video to set their team", &click_teams_,
+                 "While this is on, clicks on the video pick players instead of hiding the menu.") &&
+      click_teams_)
+    calib_mode_ = false;
+  ImGui::PushStyleColor(ImGuiCol_Text, ui::kInkDim);
+  if (click_teams_)
+    ImGui::TextWrapped("Left-click a player for %s, right-click for %s. The rest follow that shirt colour. Turn it off to hide the menu "
+                       "by clicking the video again.",
+                       team_name(0), team_name(1));
+  else
+    ImGui::TextWrapped("Off: a click on the video hides this menu.");
+  ImGui::PopStyleColor();
+  ui::card_end();
+  if (ImGui::CollapsingHeader("Pitch calibration")) {
+    ImGui::Text("%s, fit error %.2f m", last_pitch_valid_ ? (last_pitch_manual_ ? "manual" : "automatic")
+                                                          : "not calibrated",
+                last_reproj_m_);
+    if (ImGui::Button(calib_mode_ ? "Done clicking" : "Calibrate by clicking the video")) calib_mode_ = !calib_mode_, click_teams_ = false;
+    ImGui::SetItemTooltip("Fit the pitch by hand: click the chosen landmark on the video, then the next.");
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) {
       UiCommand c;
-      if (ImGui::Button("Swap teams", ImVec2(bw, 0))) {
-        c.type = CmdType::SwapTeams;
-        push_cmd(c);
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("Flip direction", ImVec2(bw, 0))) {
-        c.type = CmdType::ApplyAttackDir;
-        c.u8a = static_cast<std::uint8_t>(pipe_->attack_dir.load() > 0 ? 0 : 1);
-        push_cmd(c);
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("Find again", ImVec2(bw, 0))) {
-        c.type = CmdType::AutoTeams;
-        push_cmd(c);
-        toast("Looking for the kits again.");
-      }
-      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-      ImGui::TextWrapped("Player on the wrong team? Left-click them on the video for %s, right-click for %s.", na, nb);
-      ImGui::PopStyleColor();
-      draw_match_controls();
-      ImGui::Separator();
-      bool boxes = cfg.show_boxes != 0, mini = cfg.mini_replay != 0;
-      bool hide_map = cfg.minimap_dead_mode == static_cast<std::uint8_t>(MinimapDeadMode::Hide);
-      bool changed = false;
-      changed |= ImGui::Checkbox("Player boxes", &boxes);
-      ImGui::SameLine();
-      changed |= ImGui::Checkbox("Mini replay", &mini);
-      ImGui::SameLine();
-      changed |= ImGui::Checkbox("Hide map when paused", &hide_map);
-      bool hide_uncal = cfg.minimap_uncal_mode == static_cast<std::uint8_t>(MinimapUncalMode::Hide);
-      changed |= ImGui::Checkbox("Hide map until calibrated", &hide_uncal);
-      ImGui::SetItemTooltip("Off: the minimap shows the GimmickFC logo, its ball spinning while the pitch is being found. On: no minimap until then.");
-      ImGui::SameLine();
-      int speed = cfg.minimap_speed;
-      ImGui::SetNextItemWidth(-1);
-      changed |= ImGui::SliderInt("##mapspeed", &speed, 1, 20, "map heat speed %d");
-      ImGui::SetItemTooltip("How fast the minimap's territory heat follows play. Low: slow, smooth drift. High: reacts at once.");
-      if (changed) {
-        cfg.show_boxes = boxes ? 1 : 0;
-        cfg.mini_replay = mini ? 1 : 0;
-        cfg.minimap_dead_mode = static_cast<std::uint8_t>(hide_map ? MinimapDeadMode::Hide : MinimapDeadMode::Freeze);
-        cfg.minimap_uncal_mode = static_cast<std::uint8_t>(hide_uncal ? MinimapUncalMode::Hide : MinimapUncalMode::Logo);
-        cfg.minimap_speed = static_cast<std::uint8_t>(std::clamp(speed, 1, 20));
-        ++cfg.version;
-        pipe_->config().store(cfg);
-      }
-      ImGui::Separator();
-      draw_layer_toggles(cfg);
-      ImGui::EndTabItem();
+      c.type = CmdType::ResetHomography;
+      push_cmd(c);
+      for (bool& a : sent_anchor_) a = false;
     }
-    if (ImGui::BeginTabItem("Match")) {
-      if (ImGui::BeginChild("##match", ImVec2(0, 380.f * dpi_))) draw_match();
-      ImGui::EndChild();
-      ImGui::EndTabItem();
+    ImGui::SetItemTooltip("Drop the clicked landmarks and go back to the automatic pitch fit.");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::Combo("##landmark", &calib_pick_, kPitchLandmarkName, kPitchLandmarks);
+    ImGui::SetItemTooltip("The pitch landmark your next click marks.");
+    ImGui::TextDisabled("Pause the stream first. Click 4 or more landmarks; right-click skips one.");
+    ImGui::Checkbox("Show the fitted lines", &debug_reproj_);
+    ImGui::SetItemTooltip("Draw the pitch lines where the current fit puts them, to check it.");
+  }
+  if (ImGui::CollapsingHeader("Diagnostics")) {
+    ImGui::Checkbox("Performance overlay", &show_diag_);
+    ImGui::SetItemTooltip("Show the HUD over the video: latency, fps, replay cost and why play is dead.");
+    ImGui::Text("detector: %s", detector_ ? detector_->label() : "-");
+    ImGui::Text("capture to screen p50 %.1f ms, p99 %.1f ms",
+                static_cast<double>(pipe_->present_p50_ns.load()) / 1.0e6,
+                static_cast<double>(pipe_->present_p99_ns.load()) / 1.0e6);
+    if (ImGui::Button("Test mini replay")) {
+      UiCommand c;
+      c.type = CmdType::TestReplay;
+      push_cmd(c);
     }
-    if (ImGui::BeginTabItem("Replays")) {
-      if (ImGui::BeginChild("##replays", ImVec2(0, 300.f * dpi_))) draw_replays_tab(cfg);
-      ImGui::EndChild();
+    ImGui::SetItemTooltip("Play a mini replay of the last few seconds now.");
+    if (pending_cmd_) ImGui::TextDisabled("command queue full; will retry");
+  }
+  if (ImGui::CollapsingHeader("Thresholds and profiles")) draw_tuning(cfg);
+}
+
+void App::draw_live_card() {
+  Config cfg = pipe_->config().load();
+  draw_menu_header();
+  if (ImGui::BeginTabBar("pages")) {
+    auto page = [&](const char* name, const char* id, float& h, float min_h, auto draw) {
+      if (!ImGui::BeginTabItem(name)) return;
+      if (body_begin(id, h, min_h * dpi_)) draw();
+      body_end(h);
       ImGui::EndTabItem();
-    }
-    if (ImGui::BeginTabItem("Advanced")) {
-      if (ImGui::BeginChild("##adv", ImVec2(0, 420.f * dpi_))) {
-        if (ImGui::CollapsingHeader("Pitch calibration")) {
-          ImGui::Text("%s, fit error %.2f m", last_pitch_valid_ ? (last_pitch_manual_ ? "manual" : "automatic")
-                                                                : "not calibrated",
-                      last_reproj_m_);
-          if (ImGui::Button(calib_mode_ ? "Done clicking" : "Calibrate by clicking the video")) calib_mode_ = !calib_mode_;
-          ImGui::SetItemTooltip("Fit the pitch by hand: click the chosen landmark on the video, then the next.");
-          ImGui::SameLine();
-          if (ImGui::Button("Clear")) {
-            UiCommand c;
-            c.type = CmdType::ResetHomography;
-            push_cmd(c);
-            for (bool& a : sent_anchor_) a = false;
-          }
-          ImGui::SetItemTooltip("Drop the clicked landmarks and go back to the automatic pitch fit.");
-          ImGui::SetNextItemWidth(-1);
-          ImGui::Combo("##landmark", &calib_pick_, kPitchLandmarkName, kPitchLandmarks);
-          ImGui::SetItemTooltip("The pitch landmark your next click marks.");
-          ImGui::TextDisabled("Pause the stream first. Click 4 or more landmarks; right-click skips one.");
-          ImGui::Checkbox("Show the fitted lines", &debug_reproj_);
-          ImGui::SetItemTooltip("Draw the pitch lines where the current fit puts them, to check it.");
-        }
-        if (ImGui::CollapsingHeader("Diagnostics")) {
-          ImGui::Checkbox("Performance overlay", &show_diag_);
-          ImGui::SetItemTooltip("Show the HUD over the video: latency, fps, replay cost and why play is dead.");
-          ImGui::Text("detector: %s", detector_ ? detector_->label() : "-");
-          ImGui::Text("capture to screen p50 %.1f ms, p99 %.1f ms",
-                      static_cast<double>(pipe_->present_p50_ns.load()) / 1.0e6,
-                      static_cast<double>(pipe_->present_p99_ns.load()) / 1.0e6);
-          if (ImGui::Button("Test mini replay")) {
-            UiCommand c;
-            c.type = CmdType::TestReplay;
-            push_cmd(c);
-          }
-          ImGui::SetItemTooltip("Play a mini replay of the last few seconds now.");
-          if (pending_cmd_) ImGui::TextDisabled("command queue full; will retry");
-        }
-        if (ImGui::CollapsingHeader("Thresholds and profiles")) draw_tuning(cfg);
-      }
-      ImGui::EndChild();
-      ImGui::EndTabItem();
-    }
+    };
+    page("Home", "##home", home_h_, 300.f, [&] { draw_home(cfg); });
+    page("Match", "##match", match_h_, 300.f, [&] { draw_match(); });
+    page("Replays", "##replays", replays_h_, 300.f, [&] { draw_replays_tab(cfg); });
+    page("Advanced", "##adv", adv_h_, 300.f, [&] { draw_advanced(cfg); });
     ImGui::EndTabBar();
   }
-  ImGui::Separator();
+  drop_popups_ = false;
+  ImGui::Spacing();
   const float bw = (ImGui::GetContentRegionAvail().x - 2.f * ImGui::GetStyle().ItemSpacing.x) / 3.f;
-  if (ImGui::Button(hotkey_ok_ ? "Hide  (Alt+T)" : "Hide", ImVec2(bw, 0))) set_menu(false);
+  if (ui::button(hotkey_ok_ ? "Hide  (Alt+T)" : "Hide", ui::Kind::Quiet, ImVec2(bw, 0), "Or click anywhere off the menu."))
+    set_menu(false);
   ImGui::SameLine();
-  if (ImGui::Button("Change window", ImVec2(bw, 0))) {
+  if (ui::button("Change window", ui::Kind::Quiet, ImVec2(bw, 0), "Stop, and pick another window to watch.")) {
     stop_capture(nullptr);
     return;
   }
   ImGui::SameLine();
-  if (ImGui::Button("Quit", ImVec2(bw, 0))) quit_ = true;
+  if (ui::button("Quit", ui::Kind::Quiet, ImVec2(bw, 0))) quit_ = true;
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (calib_mode_) calib_mode_ = false;
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) drop_popups_ = true;
+    else if (calib_mode_) calib_mode_ = false;
+    else if (click_teams_) click_teams_ = false;
     else set_menu(false);
   }
+}
+
+// ---- Team check: right after the teams are found, which is which? ----
+
+void App::start_team_check(bool prompt) {
+  const float s = pipe_ ? static_cast<float>(pipe_->config().load().team_confirm_s) : 3.f;
+  check_total_ = check_left_ = std::max(s, 1.5f);
+  check_prompt_ = prompt;
+  check_age_ = 0.f;
+}
+
+// Once when the kits are found, and once more when the names arrive after
+// them: "Team A" says little, a club name can be checked. Waits for a wide
+// shot with both teams in it, else there is nothing to compare.
+void App::pump_team_check() {
+  const std::uint8_t src = pipe_->team_source.load(std::memory_order_relaxed);
+  const bool found = src == 1 || src == 2, named = match_.teams_ok != 0;
+  if (found && (seen_team_source_ == 0 || (named && !seen_named_))) {
+    if (pipe_->config().load().team_confirm_s) check_wait_ = true;
+    else if (seen_team_source_ == 0) toast("Teams found from the shirts.");
+  }
+  if (!found) check_wait_ = false;
+  seen_team_source_ = src;
+  seen_named_ = named;
+  if (check_wait_ && last_scene_ == static_cast<std::uint8_t>(Scene::Wide) && !big_replay_up()) {
+    int n[2]{};
+    for (std::uint32_t i = 0; i < last_det_count_; ++i)
+      if (last_dets_[i].class_id <= 1 && (last_team_[i] == 1 || last_team_[i] == 2)) ++n[last_team_[i] - 1];
+    if (n[0] >= 3 && n[1] >= 3) {
+      check_wait_ = false;
+      start_team_check(true);
+    }
+  }
+  if (check_left_ <= 0.f) return;
+  const float dt = std::min(0.1f, ImGui::GetIO().DeltaTime);
+  check_age_ += dt;
+  const ImVec2 m = ImGui::GetIO().MousePos;
+  if (in_team_check(m.x, m.y)) check_left_ = std::max(check_left_, std::min(1.f, check_total_));  // being read: hold
+  else check_left_ -= dt;
+}
+
+void App::draw_team_check(float cw, float ch) {
+  if (!check_prompt_ || check_left_ <= 0.f || !pipe_) return;
+  const float w = std::min(480.f * dpi_, cw - 24.f * dpi_);
+  const float in = std::min(1.f, check_age_ / 0.22f), ease = 1.f - (1.f - in) * (1.f - in) * (1.f - in);
+  const float a = ease * std::min(1.f, check_left_ / 0.25f);
+  float cx = 0.5f * cw;
+  if (menu_open_) {  // beside the menu when that sits over the middle
+    RECT m{};
+    GetWindowRect(control_hwnd_, &m);
+    MapWindowPoints(nullptr, view_hwnd_, reinterpret_cast<POINT*>(&m), 2);
+    const float l = static_cast<float>(m.left), r = static_cast<float>(m.right), g = 12.f * dpi_;
+    if (cx + 0.5f * w > l - g && cx - 0.5f * w < r + g) {
+      if (l >= w + 2.f * g) cx = std::min(cx, l - g - 0.5f * w);
+      else if (cw - r >= w + 2.f * g) cx = std::max(cx, r + g + 0.5f * w);
+    }
+  }
+  const float pad = 18.f * dpi_;
+  ImGui::SetNextWindowPos(ImVec2(cx - 0.5f * w, std::min(64.f * dpi_, 0.1f * ch) - (1.f - ease) * 18.f * dpi_), ImGuiCond_Always);
+  ImGui::SetNextWindowSize(ImVec2(w, 0.f));
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.f * dpi_);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 15.f * dpi_));
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(19, 22, 27, 246));
+  ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 34));
+  ImGui::Begin("##teamcheck", nullptr,
+               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+  auto* dl = ImGui::GetWindowDrawList();
+  const float fs = ImGui::GetFontSize();
+  auto centred = [&](ImFont* f, const char* text, ImU32 col) {
+    ImGui::PushFont(f);
+    ImGui::SetCursorPosX(0.5f * (w - ImGui::CalcTextSize(text).x));
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+  };
+  centred(view_fonts_.title ? view_fonts_.title : ImGui::GetFont(), "Teams found", ui::kInk);
+  centred(ImGui::GetFont(), "Do the boxes match the right teams?", ui::kInkDim);
+  ImGui::Spacing();
+
+  const float gap = 10.f * dpi_, tw = std::floor(0.5f * (w - 2.f * pad - gap)), th = 58.f * dpi_;
+  for (int t = 0; t < 2; ++t) {
+    if (t) ImGui::SameLine(0.f, gap);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(tw, th));
+    const ImVec2 q(p.x + tw, p.y + th);
+    const ImU32 col = kit_color(t);
+    dl->AddRectFilled(p, q, with_alpha(ui::mix(IM_COL32(36, 40, 48, 255), col, 0.2f), a), 9.f * dpi_);
+    dl->AddRect(p, q, with_alpha(col, a), 9.f * dpi_, 0, 2.f * dpi_);
+    ui::shirt(dl, ImVec2(p.x + 32.f * dpi_, 0.5f * (p.y + q.y)), 34.f * dpi_, col, a);
+    const float tx = p.x + 60.f * dpi_;
+    const bool named = match_.teams_ok != 0;
+    ui::text_fit(dl, bold_font(), fs, ImVec2(tx, p.y + 0.5f * th - fs - 1.f * dpi_), q.x - tx - 8.f * dpi_, with_alpha(ui::kInk, a),
+                 team_name(t));
+    char sub[40];
+    if (named) std::snprintf(sub, sizeof(sub), "boxes marked %s", code(t));
+    else std::snprintf(sub, sizeof(sub), "boxes marked %s", t == 0 ? "A" : "B");
+    ui::text_fit(dl, ImGui::GetFont(), 0.88f * fs, ImVec2(tx, p.y + 0.5f * th + 3.f * dpi_), q.x - tx - 8.f * dpi_,
+                 with_alpha(ui::kInkDim, a), sub);
+  }
+  ImGui::Spacing();
+  const float bh = 38.f * dpi_;
+  if (ui::button("         Switch teams", ui::Kind::Accent, ImVec2(tw, bh))) {
+    UiCommand c;
+    c.type = CmdType::SwapTeams;
+    push_cmd(c);
+    start_team_check(true);  // the boxes again, the other way round
+    check_age_ = 1.f;        // already on screen: no second entrance
+  }
+  {
+    const ImVec2 p = ImGui::GetItemRectMin(), q = ImGui::GetItemRectMax();
+    const float x = 0.5f * (p.x + q.x - ImGui::CalcTextSize("         Switch teams").x);
+    ui::swap_icon(dl, ImVec2(x + 11.f * dpi_, 0.5f * (p.y + q.y)), 18.f * dpi_, with_alpha(IM_COL32(8, 20, 13, 255), a));
+  }
+  ImGui::SameLine(0.f, gap);
+  if (ui::button("Looks right", ui::Kind::Normal, ImVec2(tw, bh))) check_left_ = std::min(check_left_, 0.2f);
+
+  // Time left, along the bottom edge.
+  ImGui::Dummy(ImVec2(0, 2.f * dpi_));
+  const ImVec2 b = ImGui::GetCursorScreenPos();
+  const float full = w - 2.f * pad, u = std::clamp(check_left_ / check_total_, 0.f, 1.f);
+  dl->AddRectFilled(b, ImVec2(b.x + full, b.y + 3.f * dpi_), with_alpha(IM_COL32(255, 255, 255, 28), a), 2.f * dpi_);
+  dl->AddRectFilled(b, ImVec2(b.x + full * u, b.y + 3.f * dpi_), with_alpha(ui::kAccent, a), 2.f * dpi_);
+  ImGui::Dummy(ImVec2(full, 3.f * dpi_));
+  check_a_ = ImGui::GetWindowPos();
+  const ImVec2 sz = ImGui::GetWindowSize();
+  check_b_ = ImVec2(check_a_.x + sz.x, check_a_.y + sz.y);
+  ImGui::End();
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(4);
 }
 
 void App::draw_menu() {
@@ -4390,7 +4872,7 @@ void App::draw_menu() {
   else draw_start_card();
   const ImGuiStyle& st = ImGui::GetStyle();
   const float content_h = ImGui::GetCursorPosY() - st.ItemSpacing.y + st.WindowPadding.y;
-  menu_sz_ = ImVec2(470.f * dpi_, std::max(80.f * dpi_, std::ceil(content_h)));
+  menu_sz_ = ImVec2((pipe_ ? 680.f : 470.f) * dpi_, std::max(80.f * dpi_, std::ceil(content_h)));
   ImGui::End();
   imgui_end(control_rtv_.Get());
   control_swap_->Present(view_hwnd_ && IsWindowVisible(view_hwnd_) ? 0u : 1u, 0);
@@ -4642,7 +5124,8 @@ int App::run() {
   if (sh) {
     dpi_ = static_cast<float>(GetDpiForWindow(control_hwnd_)) / 96.f;
     if (dpi_ <= 0.f) dpi_ = 1.f;
-    title_font_ = apply_shell_style(dpi_);
+    menu_fonts_ = apply_shell_style(dpi_);
+    ui::set_scale(dpi_);
     ImGui::GetStyle().WindowRounding = 0.f;  // DWM rounds the window itself
     const DWORD round = 2;                   // DWMWCP_ROUND
     DwmSetWindowAttribute(control_hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof(round));
@@ -4726,7 +5209,7 @@ int App::run() {
     ImGui::GetIO().IniFilename = nullptr;
     ImGui_ImplWin32_Init(view_hwnd_);
     ImGui_ImplDX11_Init(gpu_.device.Get(), gpu_.context.Get());
-    apply_shell_style(dpi_);
+    view_fonts_ = apply_shell_style(dpi_);
     affinity_ok_ = args_.recordable || SetWindowDisplayAffinity(view_hwnd_, WDA_EXCLUDEFROMCAPTURE) == TRUE;
     if (!affinity_ok_) log_line("SetWindowDisplayAffinity failed");
     status_.clear();
@@ -4745,6 +5228,7 @@ int App::run() {
     if (t_end != 0 && now_ns() >= t_end) quit = true;
     if (quit_) quit = true;
     track_target();
+    dismiss_on_outside_click();
     pump_pipeline();
     const bool view_on = view_hwnd_ && view_swap_ && IsWindowVisible(view_hwnd_);
     if (view_on) draw_view();
