@@ -1,5 +1,7 @@
 #include "shell_win.hpp"
 
+#include "resource.h"
+
 #include <dwmapi.h>
 #include <shellapi.h>
 
@@ -100,60 +102,15 @@ void list_capture_windows(std::vector<ShellWindow>& out, const std::string& last
   std::stable_sort(out.begin(), out.end(), [](const ShellWindow& a, const ShellWindow& b) { return a.score > b.score; });
 }
 
-HICON shell_icon() {
-  static HICON icon = [] {
-    constexpr int n = 32;
-    BITMAPV5HEADER bh{};
-    bh.bV5Size = sizeof(bh);
-    bh.bV5Width = n;
-    bh.bV5Height = -n;
-    bh.bV5Planes = 1;
-    bh.bV5BitCount = 32;
-    bh.bV5Compression = BI_BITFIELDS;
-    bh.bV5RedMask = 0x00ff0000;
-    bh.bV5GreenMask = 0x0000ff00;
-    bh.bV5BlueMask = 0x000000ff;
-    bh.bV5AlphaMask = 0xff000000;
-    void* bits = nullptr;
-    HDC dc = GetDC(nullptr);
-    HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bh), DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, dc);
-    if (!color) return LoadIcon(nullptr, IDI_APPLICATION);
-    auto* px = static_cast<std::uint32_t*>(bits);
-    // 4x4 supersampled: green rounded tile, white ball, dark centre patch.
-    for (int y = 0; y < n; ++y) {
-      for (int x = 0; x < n; ++x) {
-        float tile = 0, ball = 0, patch = 0;
-        for (int sy = 0; sy < 4; ++sy)
-          for (int sx = 0; sx < 4; ++sx) {
-            const float fx = x + (sx + 0.5f) / 4.f, fy = y + (sy + 0.5f) / 4.f;
-            const float qx = std::max(std::fabs(fx - 16.f) - 9.f, 0.f), qy = std::max(std::fabs(fy - 16.f) - 9.f, 0.f);
-            if (std::sqrt(qx * qx + qy * qy) <= 6.f) tile += 1.f / 16.f;
-            const float d = std::hypot(fx - 16.f, fy - 16.f);
-            if (d <= 9.5f) ball += 1.f / 16.f;
-            if (d <= 3.6f) patch += 1.f / 16.f;
-          }
-        float r = 31, g = 157, b = 85;  // tile
-        auto mix = [&](float t, float R, float G, float B) {
-          r += (R - r) * t;
-          g += (G - g) * t;
-          b += (B - b) * t;
-        };
-        mix(ball, 250, 250, 250);
-        mix(patch, 24, 28, 34);
-        const float a = tile;  // premultiplied
-        px[y * n + x] = (static_cast<std::uint32_t>(a * 255.f) << 24) | (static_cast<std::uint32_t>(r * a) << 16) |
-                        (static_cast<std::uint32_t>(g * a) << 8) | static_cast<std::uint32_t>(b * a);
-      }
-    }
-    HBITMAP mask = CreateBitmap(n, n, 1, 1, nullptr);
-    ICONINFO ii{TRUE, 0, 0, mask, color};
-    HICON h = CreateIconIndirect(&ii);
-    DeleteObject(mask);
-    DeleteObject(color);
+HICON shell_icon(bool tiny) {
+  auto load = [](bool sm) {
+    const int n = GetSystemMetrics(sm ? SM_CXSMICON : SM_CXICON);
+    auto* h = static_cast<HICON>(
+        LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_GIMMICK), IMAGE_ICON, n, n, LR_DEFAULTCOLOR));
     return h ? h : LoadIcon(nullptr, IDI_APPLICATION);
-  }();
-  return icon;
+  };
+  static HICON big = load(false), sm = load(true);
+  return tiny ? sm : big;
 }
 
 bool tray_add(HWND owner) {
@@ -163,8 +120,8 @@ bool tray_add(HWND owner) {
   nid.uID = 1;
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
   nid.uCallbackMessage = kTrayMsg;
-  nid.hIcon = shell_icon();
-  wcscpy_s(nid.szTip, L"TouchFC  (Alt+T: menu)");
+  nid.hIcon = shell_icon(true);
+  wcscpy_s(nid.szTip, L"GimmickFC  (Alt+T: menu)");
   return Shell_NotifyIconW(NIM_ADD, &nid) == TRUE;
 }
 
@@ -181,7 +138,7 @@ void tray_popup(HWND owner, bool capturing) {
   AppendMenuW(m, MF_STRING, kTrayMenu, L"Menu\tAlt+T");
   if (capturing) AppendMenuW(m, MF_STRING, kTrayStop, L"Stop and pick another window");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m, MF_STRING, kTrayQuit, L"Quit TouchFC");
+  AppendMenuW(m, MF_STRING, kTrayQuit, L"Quit GimmickFC");
   POINT p{};
   GetCursorPos(&p);
   SetForegroundWindow(owner);  // else the menu never closes

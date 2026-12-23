@@ -47,7 +47,17 @@ if(MSVC)
   target_compile_options(touchfc_imgui PRIVATE /W3 /EHsc)
 endif()
 
+# App icon and the logo layers, embedded so the exe needs no asset folder.
+set(TOUCHFC_RC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+set(TOUCHFC_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+configure_file(src/touchfc.rc.in "${CMAKE_CURRENT_BINARY_DIR}/touchfc.rc" @ONLY)
+set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/touchfc.rc" APPEND PROPERTY OBJECT_DEPENDS
+  "${TOUCHFC_ASSETS}/gimmick.ico" "${TOUCHFC_ASSETS}/GimmickV4Hand.png" "${TOUCHFC_ASSETS}/GimmickV4BallInner.png" "${TOUCHFC_ASSETS}/GimmickV4BallOuter.png"
+  "${TOUCHFC_ASSETS}/GimmickV4X.png")
+
 add_executable(touchfc
+  "${CMAKE_CURRENT_BINARY_DIR}/touchfc.rc"
+  src/logo_win.cpp
   src/main.cpp
   src/pipeline.cpp
   src/present.cpp

@@ -2,7 +2,9 @@
 
 #include "d3d_util.hpp"
 #include "log.hpp"
+#include "logo_win.hpp"
 #include "pipeline.hpp"
+#include "resource.h"
 #include "services.hpp"
 #include "shell_win.hpp"
 #include "threads_win.hpp"
@@ -169,6 +171,8 @@ class App {
 
   AppArgs args_;
   Gpu gpu_{};
+  LogoLayer logo_hand_, logo_ball_in_, logo_ball_out_;  // the uncalibrated minimap's logo
+  LogoLayer logo_full_;              // the start card's
   FullscreenPass copy_pass_{};
   FullscreenPass premul_pass_{};
   HWND control_hwnd_ = nullptr;
@@ -284,7 +288,7 @@ class App {
   // M18 match flow: pop-ups, goal banner, flames, dead-ball panels, replay log.
   void pump_flow();
   void draw_heat(float cw, float ch);
-  void draw_map_spinner(ImDrawList* dl, ImVec2 c, float r);
+  void draw_map_spinner(ImDrawList* dl, ImVec2 c, float h);
   void draw_news(float cw);
   void draw_dead_panel(float cw, float ch);
   void draw_lineup(float w);
@@ -794,7 +798,12 @@ void App::draw_view() {
 
   float ox = 0, oy = 0, scale = 1;
   D3D11_VIEWPORT fitted{0, 0, cw, ch, 0, 1};
-  if (have_frame_ && last_w_ > 0 && last_h_ > 0) {
+  if (have_frame_ && last_w_ > 0 && last_h_ > 0 && args_.mode == AppArgs::Mode::Overlay && selected_) {
+    // Overlay sits on the captured window's frame and the capture is pinned
+    // top-left at 1:1: no fit. Fitting scaled boxes down-right once the window
+    // grew (fullscreen) and shifted them by half the title bar before that.
+    fitted = {0.f, 0.f, static_cast<float>(last_w_), static_cast<float>(last_h_), 0.f, 1.f};
+  } else if (have_frame_ && last_w_ > 0 && last_h_ > 0) {
     scale = std::min(cw / static_cast<float>(last_w_), ch / static_cast<float>(last_h_));
     const float dw = static_cast<float>(last_w_) * scale;
     const float dh = static_cast<float>(last_h_) * scale;
@@ -979,7 +988,7 @@ void App::draw_view() {
         }
         if (mm_ball_) dl->AddCircleFilled(map(mm_bx_, mm_by_), 4.f, IM_COL32(255, 255, 255, 255) & dim);
       }
-      if (uncal) draw_map_spinner(dl, ImVec2(mx + 0.5f * mw, my + 0.5f * mh), 0.24f * mh);
+      if (uncal) draw_map_spinner(dl, ImVec2(mx + 0.5f * mw, my + 0.5f * mh), 0.8f * mh);
       const char* msg = !dead ? nullptr : pipe_ && pipe_->stats_paused.load(std::memory_order_relaxed) ? "half time" : "paused";
       if (msg) {
         const ImVec2 sz = ImGui::CalcTextSize(msg);
@@ -1814,30 +1823,78 @@ void App::card_chips(int side, bool same_line) {
 // Pixel flames along the bottom edge, in the attacking team's colour, that
 // grow as the team in possession nears the other goal: nothing before the
 // attacking half, full height in the box.
-// No pitch fit yet: the app icon (green tile, white ball) in the minimap,
-// the ball turning like a loading wheel: an eased turn, then a short stop.
-void App::draw_map_spinner(ImDrawList* dl, ImVec2 c, float r) {
+// No pitch fit yet: the logo in the minimap, no tile behind it. The hand
+// stays put and the ball, drawn over it where it sits in the logo, turns like
+// a loading wheel: an eased turn, then a short stop. `h`: the logo's height.
+void App::draw_map_spinner(ImDrawList* dl, ImVec2 c, float h) {
   constexpr float kPi = 3.14159265f;
   const double t = static_cast<double>(now_ns()) * 1e-9;
   constexpr double kSpin = 0.9, kStop = 0.45;
   const float ph = static_cast<float>(std::fmod(t, kSpin + kStop) / kSpin);
   const float e = ph >= 1.f ? 1.f : ph < 0.5f ? 4.f * ph * ph * ph : 1.f - 4.f * (1.f - ph) * (1.f - ph) * (1.f - ph);
-  const float rot = 2.f * kPi * e - 0.5f * kPi;
-  const float tile = 1.25f * r;
-  dl->AddRectFilled(ImVec2(c.x - tile, c.y - tile), ImVec2(c.x + tile, c.y + tile), IM_COL32(31, 157, 85, 235),
-                    0.4f * tile);
-  dl->AddCircleFilled(c, r, IM_COL32(250, 250, 250, 255), 40);
+  const float rot = 2.f * kPi * e;
+  const float cs = std::cos(rot), sn = std::sin(rot);
+  auto quad = [&](ImTextureID tex, ImVec2 m, float hw, float hh) {  // centre m, half size, turned by rot
+    auto p = [&](float x, float y) { return ImVec2(m.x + x * cs - y * sn, m.y + x * sn + y * cs); };
+    dl->AddImageQuad(tex, p(-hw, -hh), p(hw, -hh), p(hw, hh), p(-hw, hh));
+  };
+  if (logo_hand_.ok() && logo_ball_in_.ok() && logo_ball_out_.ok()) {
+    // The ball's inner pentagons are not centred on its rim, so the art comes
+    // in two layers (scripts/make_logo_assets.py), each turning about its own
+    // centre: the pattern, clipped to a fixed circle inside the rim, then the
+    // rim and edge pieces over it. At rest they make the logo as drawn.
+    constexpr float kBallClip = 0.92f;  // CLIP in make_logo_assets.py
+    constexpr int kSeg = 48;
+    const float s = h / static_cast<float>(logo_hand_.h);
+    const ImVec2 o(c.x - 0.5f * s * static_cast<float>(logo_hand_.w), c.y - 0.5f * h);
+    auto at = [&](const LogoLayer& l) {
+      return ImVec2(o.x + s * static_cast<float>(l.x - logo_hand_.x), o.y + s * static_cast<float>(l.y - logo_hand_.y));
+    };
+    auto tex = [](const LogoLayer& l, float px) { return reinterpret_cast<ImTextureID>(l.pick(px)); };
+    dl->AddImage(tex(logo_hand_, h), o, ImVec2(o.x + s * static_cast<float>(logo_hand_.w), o.y + h));
+    const ImVec2 io = at(logo_ball_in_);
+    const float iw = s * static_cast<float>(logo_ball_in_.w), ih = s * static_cast<float>(logo_ball_in_.h);
+    const ImVec2 q(io.x + 0.5f * iw, io.y + 0.5f * ih);  // the pattern's centre
+    const ImVec2 oo = at(logo_ball_out_);
+    const float ow = s * static_cast<float>(logo_ball_out_.w), oh = s * static_cast<float>(logo_ball_out_.h);
+    const ImVec2 d(oo.x + 0.5f * ow, oo.y + 0.5f * oh);  // the rim's centre
+    const float rc = kBallClip * 0.5f * ow;
+    auto uv = [&](ImVec2 p) {  // where p samples the pattern once it has turned by rot about q
+      const float x = p.x - q.x, y = p.y - q.y;
+      return ImVec2((q.x + x * cs + y * sn - io.x) / iw, (q.y - x * sn + y * cs - io.y) / ih);
+    };
+    dl->PushTextureID(tex(logo_ball_in_, ih));
+    dl->PrimReserve(kSeg * 3, kSeg + 1);
+    const auto base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+    dl->PrimWriteVtx(d, uv(d), IM_COL32_WHITE);
+    for (int k = 0; k < kSeg; ++k) {
+      const float a = 2.f * kPi * static_cast<float>(k) / kSeg;
+      const ImVec2 p(d.x + rc * std::cos(a), d.y + rc * std::sin(a));
+      dl->PrimWriteVtx(p, uv(p), IM_COL32_WHITE);
+    }
+    for (int k = 0; k < kSeg; ++k) {
+      dl->PrimWriteIdx(base);
+      dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + k));
+      dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + 1 + (k + 1) % kSeg));
+    }
+    dl->PopTextureID();
+    quad(tex(logo_ball_out_, oh), d, 0.5f * ow, 0.5f * oh);
+    return;
+  }
+  // Images missing: a plain ball, same turn.
+  const float r = 0.3f * h;
   const ImU32 dark = IM_COL32(24, 28, 34, 255);
+  dl->AddCircleFilled(c, r, IM_COL32(250, 250, 250, 255), 40);
   ImVec2 pent[5], outer[5];
   for (int k = 0; k < 5; ++k) {
-    const float a = rot + static_cast<float>(k) * 2.f * kPi / 5.f;
+    const float a = rot - 0.5f * kPi + static_cast<float>(k) * 2.f * kPi / 5.f;
     pent[k] = ImVec2(c.x + 0.34f * r * std::cos(a), c.y + 0.34f * r * std::sin(a));
     outer[k] = ImVec2(c.x + 0.8f * r * std::cos(a), c.y + 0.8f * r * std::sin(a));
   }
   for (int k = 0; k < 5; ++k) dl->AddLine(pent[k], outer[k], dark, std::max(1.f, 0.07f * r));
   dl->AddConvexPolyFilled(pent, 5, dark);
   for (int k = 0; k < 5; ++k) dl->AddCircleFilled(outer[k], 0.18f * r, dark, 16);
-  dl->AddCircle(c, r, IM_COL32(24, 28, 34, 120), 40, std::max(1.f, 0.05f * r));
+  dl->AddCircle(c, r, dark, 40, std::max(1.f, 0.05f * r));
 }
 
 void App::draw_heat(float cw, float ch) {
@@ -3078,7 +3135,7 @@ void App::draw_provider_pick() {
   } else {
     ImGui::TextColored(ImVec4(1.f, 0.7f, 0.3f, 1.f), "set GOAL_API_KEY");
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("%s", "In PowerShell:  setx GOAL_API_KEY \"your-key\"\nTouchFC picks it up here, no restart needed.");
+      ImGui::SetTooltip("%s", "In PowerShell:  setx GOAL_API_KEY \"your-key\"\nGimmickFC picks it up here, no restart needed.");
   }
 }
 
@@ -3169,7 +3226,7 @@ bool App::start_overlay_capture() {
   dead_panel_ = -1;
   replay_clip_ = -1;
   set_menu(true);  // the menu stays up after the start; Alt+T hides it
-  toast(hotkey_ok_ ? "TouchFC is on. Alt+T hides and shows the menu." : "TouchFC is on. The tray icon hides and shows the menu.",
+  toast(hotkey_ok_ ? "GimmickFC is on. Alt+T hides and shows the menu." : "GimmickFC is on. The tray icon hides and shows the menu.",
         6.0);
   return true;
 }
@@ -4005,10 +4062,19 @@ std::string clip_text(const std::string& s, std::size_t n) {
 }  // namespace
 
 void App::draw_start_card() {
+  // The logo to the left of the title and tagline, as tall as the two.
+  if (logo_full_.ok()) {
+    const float lh = 64.f * dpi_, lw = lh * static_cast<float>(logo_full_.w) / static_cast<float>(logo_full_.h);
+    ImGui::Image(reinterpret_cast<ImTextureID>(logo_full_.pick(lh)), ImVec2(lw, lh));
+    ImGui::SameLine(0.f, 10.f * dpi_);
+  }
+  ImGui::BeginGroup();
+  if (logo_full_.ok()) ImGui::Dummy(ImVec2(0.f, 6.f * dpi_));
   if (title_font_) ImGui::PushFont(title_font_);
-  ImGui::TextUnformatted("TouchFC");
+  ImGui::TextUnformatted("GimmickFC");
   if (title_font_) ImGui::PopFont();
   ImGui::TextDisabled("Live stats and tracking over any football stream.");
+  ImGui::EndGroup();
   ImGui::Spacing();
   refresh_windows();
   ImGui::TextUnformatted("What are you watching?");
@@ -4083,7 +4149,7 @@ void App::draw_live_card() {
   Config cfg = pipe_->config().load();
   const char* win = last_window_title_.c_str();
   if (title_font_) ImGui::PushFont(title_font_);
-  ImGui::TextUnformatted("TouchFC");
+  ImGui::TextUnformatted("GimmickFC");
   if (title_font_) ImGui::PopFont();
   ImGui::SameLine();
   ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.f * dpi_);
@@ -4209,7 +4275,7 @@ void App::draw_live_card() {
       changed |= ImGui::Checkbox("Hide map when paused", &hide_map);
       bool hide_uncal = cfg.minimap_uncal_mode == static_cast<std::uint8_t>(MinimapUncalMode::Hide);
       changed |= ImGui::Checkbox("Hide map until calibrated", &hide_uncal);
-      ImGui::SetItemTooltip("Off: the minimap shows the TouchFC logo spinning while the pitch is being found. On: no minimap until then.");
+      ImGui::SetItemTooltip("Off: the minimap shows the GimmickFC logo, its ball spinning while the pitch is being found. On: no minimap until then.");
       ImGui::SameLine();
       int speed = cfg.minimap_speed;
       ImGui::SetNextItemWidth(-1);
@@ -4348,7 +4414,7 @@ void App::draw_control() {
   ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize, ImGuiCond_Always);
   ImGui::Begin("TouchFC", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
-  ImGui::TextUnformatted("TouchFC");
+  ImGui::TextUnformatted("GimmickFC");
   if (!status_.empty()) ImGui::TextWrapped("%s", status_.c_str());
   if (pipe_) {
     Config cfg = pipe_->config().load();
@@ -4541,6 +4607,11 @@ int App::run() {
   if (!args_.pitch_dump_path.empty()) pitch_dump_ = std::fopen(args_.pitch_dump_path.c_str(), "w");
   load_presets();
   if (!create_gpu(gpu_)) return 1;
+  if (!load_logo_layer(gpu_.device.Get(), IDR_LOGO_HAND, logo_hand_) ||
+      !load_logo_layer(gpu_.device.Get(), IDR_LOGO_BALL_IN, logo_ball_in_) ||
+      !load_logo_layer(gpu_.device.Get(), IDR_LOGO_BALL_OUT, logo_ball_out_))
+    log_line("logo: embedded images did not load; the minimap draws a plain ball");
+  if (!load_logo_layer(gpu_.device.Get(), IDR_LOGO_FULL, logo_full_)) log_line("logo: start card logo did not load");
   if (!compile_pass(gpu_.device.Get(), false, copy_pass_)) return 1;
   if (!compile_pass(gpu_.device.Get(), true, premul_pass_)) return 1;
 
@@ -4551,14 +4622,14 @@ int App::run() {
   wc.lpszClassName = L"TouchFCWindow";
   wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
   wc.hIcon = shell_icon();
-  wc.hIconSm = shell_icon();
+  wc.hIconSm = shell_icon(true);
   if (!RegisterClassExW(&wc)) return 1;
 
   // Overlay mode: the control window is a borderless card over the stream,
   // off the taskbar, out of captures, opened with Alt+T or the tray.
   control_binding_.control = true;
   const bool sh = shell();
-  if (!create_window(control_hwnd_, sh ? L"TouchFC" : L"TouchFC control", sh ? WS_POPUP : WS_OVERLAPPEDWINDOW,
+  if (!create_window(control_hwnd_, sh ? L"GimmickFC" : L"GimmickFC control", sh ? WS_POPUP : WS_OVERLAPPEDWINDOW,
                      sh ? (WS_EX_TOPMOST | WS_EX_TOOLWINDOW) : 0, sh ? 470 : 440, sh ? 300 : 720, control_binding_))
     return 1;
   if (!create_hwnd_swap(control_hwnd_, control_swap_, false)) return 1;
@@ -4620,7 +4691,7 @@ int App::run() {
       pipe_->start(*source_, *sink_, *detector_, args_.pin, pitch_.get());
       start_services();
       load_last_profile();
-      if (!create_window(view_hwnd_, L"TouchFC", WS_OVERLAPPEDWINDOW, 0, 1280, 760, view_binding_)) return 1;
+      if (!create_window(view_hwnd_, L"GimmickFC", WS_OVERLAPPEDWINDOW, 0, 1280, 760, view_binding_)) return 1;
       if (!create_hwnd_swap(view_hwnd_, view_swap_, false)) return 1;
       recreate_rtv(view_swap_.Get(), view_rtv_);
       view_binding_.imgui = ImGui::CreateContext();
@@ -4633,7 +4704,7 @@ int App::run() {
   } else {
     const DWORD ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
                      WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    if (!create_window(view_hwnd_, L"TouchFC overlay", WS_POPUP, ex, 640, 360, view_binding_)) return 1;
+    if (!create_window(view_hwnd_, L"GimmickFC overlay", WS_POPUP, ex, 640, 360, view_binding_)) return 1;
     if (!create_hwnd_swap(view_hwnd_, view_swap_, true)) {
       log_line("composition swap chain failed");
       return 1;

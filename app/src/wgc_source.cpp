@@ -6,6 +6,7 @@
 #include "touchfc/wake.hpp"
 
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <wrl/client.h>
 
 #include <winrt/Windows.Foundation.h>
@@ -17,6 +18,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -41,8 +43,16 @@ class WgcSource final : public FrameSource {
       error = "Windows Graphics Capture is not supported on this machine";
       return false;
     }
+    // WGC captures the window's visible frame (title bar included), the same
+    // rect the overlay is placed on. The client rect is smaller, and sizing to
+    // it put every box off by the title bar.
     RECT rc{};
-    if (!GetClientRect(hwnd_, &rc) || rc.right <= 16 || rc.bottom <= 16) {
+    if (FAILED(DwmGetWindowAttribute(hwnd_, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))) &&
+        !GetWindowRect(hwnd_, &rc)) {
+      error = "capture target has no window rect";
+      return false;
+    }
+    if (rc.right - rc.left <= 16 || rc.bottom - rc.top <= 16) {
       error = "capture target has no client area";
       return false;
     }
@@ -62,6 +72,7 @@ class WgcSource final : public FrameSource {
       pool_ = nullptr;
     }
     staging_.Reset();
+    winrt_device_ = nullptr;
     context_.Reset();
     device_.Reset();
     started_ = false;
@@ -105,7 +116,7 @@ class WgcSource final : public FrameSource {
     if (FAILED(device_.As(&dxgi))) return false;
     winrt::com_ptr<IInspectable> inspectable;
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), inspectable.put()));
-    auto winrt_device = inspectable.as<dx::IDirect3DDevice>();
+    winrt_device_ = inspectable.as<dx::IDirect3DDevice>();
 
     auto factory = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     wgc::GraphicsCaptureItem item{nullptr};
@@ -115,8 +126,9 @@ class WgcSource final : public FrameSource {
     const winrt::Windows::Graphics::SizeInt32 size{static_cast<int32_t>(width_),
                                                     static_cast<int32_t>(height_)};
     pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        winrt_device, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
+        winrt_device_, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
         size);
+    pool_size_ = size;
     session_ = pool_.CreateCaptureSession(item);
     session_.IsCursorCaptureEnabled(false);
     if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
@@ -185,26 +197,42 @@ class WgcSource final : public FrameSource {
     winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(tex.GetAddressOf())));
     D3D11_TEXTURE2D_DESC desc{};
     tex->GetDesc(&desc);
-    if (desc.Width > slot.meta.width || desc.Height > slot.meta.height || desc.Width == 0) {
-      log_line("capture frame is larger than the slot; ignoring");
-      frame.Close();
-      return false;
+    // The window was resized (fullscreen, maximise). WGC neither scales nor
+    // grows the pool: resize it, then keep the content pinned top-left at 1:1
+    // in the fixed slot (cropped or padded), so boxes still land on the window.
+    const auto content = frame.ContentSize();
+    if (content.Width > 0 && content.Height > 0 &&
+        (content.Width != pool_size_.Width || content.Height != pool_size_.Height)) {
+      pool_.Recreate(winrt_device_, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                     2, content);
+      pool_size_ = content;
+      log_line("capture window resized to " + std::to_string(content.Width) + "x" + std::to_string(content.Height) +
+               (static_cast<std::uint32_t>(content.Width) > width_ || static_cast<std::uint32_t>(content.Height) > height_
+                    ? "; larger than at start, re-pick the window to analyse all of it"
+                    : ""));
     }
-    ensure_staging(desc.Width, desc.Height);
-    context_->CopyResource(staging_.Get(), tex.Get());
+    const std::uint32_t cw = std::min({desc.Width, static_cast<std::uint32_t>(std::max(content.Width, 1)), width_});
+    const std::uint32_t ch = std::min({desc.Height, static_cast<std::uint32_t>(std::max(content.Height, 1)), height_});
+    ensure_staging(width_, height_);
+    const D3D11_BOX box{0, 0, 0, cw, ch, 1};
+    context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, tex.Get(), 0, &box);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     winrt::check_hresult(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped));
-    const std::uint32_t row_bytes = desc.Width * 4;
-    for (UINT y = 0; y < desc.Height; ++y) {
-      std::memcpy(slot.bgra.get() + static_cast<std::size_t>(y) * slot.stride,
-                  static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
-                  row_bytes);
+    for (UINT y = 0; y < height_; ++y) {
+      std::uint8_t* row = slot.bgra.get() + static_cast<std::size_t>(y) * slot.stride;
+      if (y >= ch) {
+        std::memset(row, 0, static_cast<std::size_t>(width_) * 4);
+        continue;
+      }
+      std::memcpy(row, static_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
+                  static_cast<std::size_t>(cw) * 4);
+      if (cw < width_) std::memset(row + static_cast<std::size_t>(cw) * 4, 0, static_cast<std::size_t>(width_ - cw) * 4);
     }
     context_->Unmap(staging_.Get(), 0);
     const auto rel = frame.SystemRelativeTime();
     slot.meta.t_capture = qpc_100ns_to_app_ns(rel.count());
-    slot.meta.width = desc.Width;
-    slot.meta.height = desc.Height;
+    slot.meta.width = width_;
+    slot.meta.height = height_;
     slot.meta.pts_ns = 0;
     slot.meta.flags = 0;
     frame.Close();
@@ -225,6 +253,8 @@ class WgcSource final : public FrameSource {
   std::uint32_t staging_h_ = 0;
   wgc::Direct3D11CaptureFramePool pool_{nullptr};
   wgc::GraphicsCaptureSession session_{nullptr};
+  dx::IDirect3DDevice winrt_device_{nullptr};
+  winrt::Windows::Graphics::SizeInt32 pool_size_{};
 };
 
 }  // namespace

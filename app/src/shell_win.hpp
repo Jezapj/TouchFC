@@ -22,7 +22,7 @@ struct ShellWindow {
 // first: the last pick, then browsers and players, then z-order.
 void list_capture_windows(std::vector<ShellWindow>& out, const std::string& last_title);
 
-HICON shell_icon();  // drawn once: a ball on a pitch-green tile
+HICON shell_icon(bool tiny = false);  // the GimmickFC logo from the exe's resources
 
 inline constexpr UINT kTrayMsg = WM_APP + 1;
 enum TrayCmd : UINT { kTrayMenu = 1, kTrayStop, kTrayQuit };

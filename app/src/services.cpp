@@ -1306,7 +1306,11 @@ void Services::play_log(std::uint32_t id) {
     if (!mine) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   if (!mine) return;
-  dst.allocate();
+  if (!dst.allocate()) {
+    dst.state.store(ClipState::Free, std::memory_order_release);
+    log_line("replay log: not enough free memory to load the clip");
+    return;
+  }
   dst.req = src->req;
   dst.n = 0;
   for (std::size_t k = 0; k < src->jpg.size() && dst.n < kClipFrames; ++k) {

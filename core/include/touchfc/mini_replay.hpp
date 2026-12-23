@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 
 #if defined(__AVX2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 #  ifndef TOUCHFC_HAS_AVX2
@@ -120,9 +121,12 @@ struct ThumbMeta {
 // the writer reached meanwhile, so the writer never waits.
 class ThumbRing {
  public:
-  void allocate() {
-    if (!px_) px_.reset(new std::uint8_t[kThumbBytes * kThumbRing]);
+  // ~155 MB. False when the system is out of memory: no mini replay then.
+  bool allocate() noexcept {
+    if (!px_) px_.reset(new (std::nothrow) std::uint8_t[kThumbBytes * kThumbRing]);
+    return allocated();
   }
+  void release() noexcept { px_.reset(); }
   bool allocated() const noexcept { return px_ != nullptr; }
 
   std::uint8_t* begin_write(const ThumbMeta& m) noexcept {
@@ -221,8 +225,9 @@ struct ClipBuffer {
   int n = 0;
   ThumbMeta meta[kClipFrames]{};
   std::unique_ptr<std::uint8_t[]> px;
-  void allocate() {
-    if (!px) px.reset(new std::uint8_t[kThumbBytes * kClipFrames]);
+  bool allocate() noexcept {
+    if (!px) px.reset(new (std::nothrow) std::uint8_t[kThumbBytes * kClipFrames]);
+    return px != nullptr;
   }
   std::uint8_t* frame(int k) noexcept { return px.get() + kThumbBytes * static_cast<std::size_t>(k); }
   const std::uint8_t* frame(int k) const noexcept { return px.get() + kThumbBytes * static_cast<std::size_t>(k); }

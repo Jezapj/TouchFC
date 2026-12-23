@@ -36,8 +36,14 @@ void Pipeline::start(FrameSource& source, HdrSink& sink, Detector& detector, boo
   t2_done_.store(false, std::memory_order_relaxed);
   t3_done_.store(false, std::memory_order_relaxed);
   // M15 buffers: ~155 MB ring, two ~145 MB clips (50 fps). Allocated here, before the threads.
-  thumb_ring_.allocate();
-  for (auto& c : clips_) c.allocate();
+  // Short of memory: run on without mini replay rather than fail the start.
+  bool mem_ok = thumb_ring_.allocate();
+  for (auto& c : clips_) mem_ok = mem_ok && c.allocate();
+  if (!mem_ok) {
+    thumb_ring_.release();
+    for (auto& c : clips_) c.px.reset();
+    log_line("mini replay off: not enough free memory for its buffers (~450 MB)");
+  }
   thumb_scaler_.prepare(static_cast<int>(pool_.width()), static_cast<int>(pool_.height()));
   t1_ = std::thread([this] { run_t1(); });
   t2_ = std::thread([this] { run_t2(); });
