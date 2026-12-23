@@ -86,15 +86,15 @@ The app finds the repo root itself (it looks up from the exe for `config\detecto
 On a live stream, open `build\windows-msvc\app\Release\touchfc.exe` (double-click, or run it with no arguments). There is no main window; TouchFC works like a game overlay:
 1. A card opens over your screen. Pick what you're watching (the likeliest window is preselected and the last one is remembered), optionally a settings profile and the model, then **Start**. Play the stream full screen or large.
 2. The card goes away and the stats draw over the stream. Teams come from the shirts after a few seconds of wide play and the attack direction after about 15 s; a short message on the overlay says when each is found. The change of ends at half time is followed too.
-3. When both teams have been found, the player boxes show for about 3 s with a small prompt: check who is who and press **Switch teams** if they are the wrong way round. It shows once more when the team names are read later. "team check seconds" in Advanced sets how long; 0 turns it off.
-4. **Alt+T** (or the tray icon) opens the menu, docked top right of the stream. Click anywhere off it to hide it.
+3. When both teams have been found, the player boxes show for about 6 s with a small prompt: check who is who and press **Switch teams** if they are the wrong way round. It shows once more when the team names are read later. "team check seconds" in Advanced sets how long; 0 turns it off.
+4. **Alt+T** (or the taskbar button, or the tray icon) opens the menu, docked top right of the stream. Click anywhere off it to hide it.
    - **Home:**
      - Teams: click a team to choose its colour, **Switch** to swap the two teams, **Flip direction**, **Find kits again**, and **Clear names, search again** if the wrong names were read.
      - Match: the 1st / 2nd half switch, **Half time**, instant replay, cards, and **Reset stats** (asks first).
      - Display: a switch for each extra on the overlay. In play: shot / key pass pop-ups, turnover pop-up, goal banner, flames. Out of play: lineups, back line heights, match momentum.
    - **Match:** league, date, home and away teams. This fetches lineups, form and kit colours, and makes A the home team. `--match eng.1:YYYYMMDD:home:away` does it from the command line.
    - **Replays:** the last few shots and key passes (8 by default). **Play** shows one again over the stream.
-   - **Advanced:** **Click players on the video to set their team** (left-click for the first team, right-click for the second, and the rest follow that colour; clicks on the video don't hide the menu while it is on), pitch calibration by clicking the video, a performance overlay, and every threshold with profile save and load.
+   - **Advanced:** **Click players on the video to set their team** (left-click for the first team, right-click for the second, and the rest follow that colour; clicks on the video don't hide the menu while it is on), pitch calibration by clicking the video, the taskbar button on or off (also on the tray icon's right-click menu), a performance overlay, and every threshold with profile save and load.
    - **Hide** (or Esc), **Change window**, **Quit**. Quit is also on the tray icon's right-click menu.
 
 To see the extras without a match on: `touchfc.exe --selftest --demo-flow` cycles through them with made-up data.

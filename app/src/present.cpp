@@ -123,6 +123,8 @@ class App {
   void on_close();  // live: hide the menu; before capture: quit
   void on_tray(LPARAM lp);
   void on_shell_cmd(UINT id);
+  void on_task_open() { task_click_ = true; }  // the taskbar button; handled in run()
+  void on_task_close() { quit_ = true; }
   bool view_interactive() const { return view_interactive_; }
   bool big_replay_up() const { return replay_clip_ >= 0 && cur_big_; }
   void on_view_click(int x, int y, bool right);
@@ -131,6 +133,9 @@ class App {
  private:
   // refocus: closing hands the keyboard back to the stream's window.
   void set_menu(bool open, bool refocus = true);
+  bool create_task_window();
+  void set_taskbar(bool on, bool save);
+  void pump_task_click();
   void dismiss_on_outside_click();
   bool mouse_pressed();  // a left or right press anywhere since the last call
   bool mouse_down_[2]{};
@@ -456,13 +461,16 @@ class App {
   bool view_dismiss_ = false;  // a click off the menu went down on the video
   bool drop_popups_ = false;   // close the menu's pop-ups on its next frame
   TimeNs dismissed_t_ = 0;     // when a click elsewhere hid the menu
+  HWND task_hwnd_ = nullptr;   // always minimised: only there for its taskbar button
+  bool task_show_ = true;
+  bool task_click_ = false;
   float menu_max_h_ = 900.f;
   float home_h_ = 0.f, match_h_ = 0.f, replays_h_ = 0.f, adv_h_ = 0.f;  // tab contents, last frame
   // Colours picked by hand, per side; they stay with the name when the teams swap.
   bool kit_set_[2]{};
   float kit_rgb_[2][3]{};
   // Team check: seconds left (held while the cursor is on the prompt), and where the prompt is.
-  float check_left_ = 0.f, check_age_ = 0.f, check_total_ = 3.f;
+  float check_left_ = 0.f, check_age_ = 0.f, check_total_ = 6.f;
   bool check_prompt_ = false, check_wait_ = false;
   ImVec2 check_a_{}, check_b_{};
   bool seen_named_ = false;
@@ -571,6 +579,49 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       break;
   }
   return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+constexpr const char* kTaskbarPick = "profiles/taskbar.txt";  // 1: a taskbar button, 0: none
+
+// The taskbar button's window. It never opens: a restore opens the menu instead.
+LRESULT CALLBACK task_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_QUERYOPEN:
+      if (app) app->on_task_open();
+      return 0;
+    case WM_SYSCOMMAND: {
+      const WPARAM c = wparam & 0xFFF0;
+      if (c == SC_RESTORE || c == SC_MAXIMIZE) {
+        if (app) app->on_task_open();
+        return 0;
+      }
+      break;
+    }
+    case WM_CLOSE:
+      if (app) app->on_task_close();
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+bool App::create_task_window() {
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = task_proc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"TouchFCTaskbar";
+  wc.hIcon = shell_icon();
+  wc.hIconSm = shell_icon(true);
+  if (!RegisterClassExW(&wc)) return false;
+  task_hwnd_ = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"GimmickFC",
+                               WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MINIMIZE, 0, 0, 0, 0, nullptr, nullptr,
+                               wc.hInstance, nullptr);
+  if (!task_hwnd_) return false;
+  SetWindowLongPtrW(task_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+  return true;
 }
 
 bool App::create_window(HWND& out, const wchar_t* title, DWORD style, DWORD ex, int w, int h,
@@ -4128,12 +4179,35 @@ void App::on_tray(LPARAM lp) {
   // The press on the tray icon has just hidden an open menu: leave it hidden.
   if (lp == WM_LBUTTONUP && !menu_open_ && now_ns() - dismissed_t_ < 600000000LL) return;
   if (lp == WM_LBUTTONUP) toggle_menu();
-  else if (lp == WM_RBUTTONUP) tray_popup(control_hwnd_, pipe_ != nullptr);
+  else if (lp == WM_RBUTTONUP) tray_popup(control_hwnd_, pipe_ != nullptr, task_show_);
+}
+
+void App::set_taskbar(bool on, bool save) {
+  // With no tray icon and no Alt+T the button is the only way back to the menu.
+  if (!tray_ok_ && !hotkey_ok_) on = true;
+  task_show_ = on;
+  if (task_hwnd_) ShowWindow(task_hwnd_, on ? SW_SHOWMINNOACTIVE : SW_HIDE);
+  if (!save) return;
+  std::error_code ec;
+  std::filesystem::create_directories("profiles", ec);
+  std::ofstream(kTaskbarPick) << (on ? 1 : 0);
+}
+
+void App::pump_task_click() {
+  if (!task_click_) return;
+  task_click_ = false;
+  // The press on the button has just hidden an open menu: leave it hidden.
+  if (!menu_open_ && now_ns() - dismissed_t_ < 600000000LL) {
+    if (pipe_ && selected_ && IsWindow(selected_)) SetForegroundWindow(selected_);
+    return;
+  }
+  set_menu(true);
 }
 
 void App::on_shell_cmd(UINT id) {
   if (id == kTrayMenu) set_menu(true);
   else if (id == kTrayStop) stop_capture(nullptr);
+  else if (id == kTrayTaskbar) set_taskbar(!task_show_, true);
   else if (id == kTrayQuit) quit_ = true;
 }
 
@@ -4639,6 +4713,13 @@ void App::draw_advanced(Config& cfg) {
     ImGui::TextWrapped("Off: a click on the video hides this menu.");
   ImGui::PopStyleColor();
   ui::card_end();
+  ui::card_begin("##appcard", "APP");
+  bool task = task_show_;
+  ImGui::BeginDisabled(!tray_ok_ && !hotkey_ok_);
+  if (ui::toggle("Show GimmickFC on the taskbar", &task, "The taskbar button opens this menu. The tray icon stays either way."))
+    set_taskbar(task, true);
+  ImGui::EndDisabled();
+  ui::card_end();
   if (ImGui::CollapsingHeader("Pitch calibration")) {
     ImGui::Text("%s, fit error %.2f m", last_pitch_valid_ ? (last_pitch_manual_ ? "manual" : "automatic")
                                                           : "not calibrated",
@@ -4717,7 +4798,7 @@ void App::draw_live_card() {
 // ---- Team check: right after the teams are found, which is which? ----
 
 void App::start_team_check(bool prompt) {
-  const float s = pipe_ ? static_cast<float>(pipe_->config().load().team_confirm_s) : 3.f;
+  const float s = pipe_ ? static_cast<float>(pipe_->config().load().team_confirm_s) : 6.f;
   check_total_ = check_left_ = std::max(s, 1.5f);
   check_prompt_ = prompt;
   check_age_ = 0.f;
@@ -5108,7 +5189,7 @@ int App::run() {
   if (!RegisterClassExW(&wc)) return 1;
 
   // Overlay mode: the control window is a borderless card over the stream,
-  // off the taskbar, out of captures, opened with Alt+T or the tray.
+  // out of captures, opened with Alt+T, the tray or the taskbar (task_hwnd_).
   control_binding_.control = true;
   const bool sh = shell();
   if (!create_window(control_hwnd_, sh ? L"GimmickFC" : L"GimmickFC control", sh ? WS_POPUP : WS_OVERLAPPEDWINDOW,
@@ -5143,6 +5224,13 @@ int App::run() {
       }
     }
     tray_ok_ = tray_add(control_hwnd_);
+    if (create_task_window()) {
+      int on = 1;
+      std::ifstream(kTaskbarPick) >> on;
+      set_taskbar(on != 0, false);
+    } else {
+      log_line("no taskbar button");
+    }
     std::ifstream in("profiles/window.txt");
     std::getline(in, last_window_title_);
     show_diag_ = false;
@@ -5229,6 +5317,7 @@ int App::run() {
     if (quit_) quit = true;
     track_target();
     dismiss_on_outside_click();
+    pump_task_click();
     pump_pipeline();
     const bool view_on = view_hwnd_ && view_swap_ && IsWindowVisible(view_hwnd_);
     if (view_on) draw_view();

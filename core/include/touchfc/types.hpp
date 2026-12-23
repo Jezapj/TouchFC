@@ -244,7 +244,7 @@ struct Config {
   std::uint8_t kp_close = 1;       // keypoint model on close shots too, not only wide ones
   std::uint8_t minimap_uncal_mode = 0;  // MinimapUncalMode
   std::uint8_t minimap_speed = 5;       // minimap heat eases with a time constant of 4 / speed s
-  std::uint8_t team_confirm_s = 3;      // boxes and the switch-teams prompt after the teams are found (0: off)
+  std::uint8_t team_confirm_s = 6;      // boxes and the switch-teams prompt after the teams are found (0: off)
   std::uint8_t pad_end[1]{};     // explicit: no implicit padding (SeqLock copies the bytes)
 };
 

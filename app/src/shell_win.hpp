@@ -25,10 +25,10 @@ void list_capture_windows(std::vector<ShellWindow>& out, const std::string& last
 HICON shell_icon(bool tiny = false);  // the GimmickFC logo from the exe's resources
 
 inline constexpr UINT kTrayMsg = WM_APP + 1;
-enum TrayCmd : UINT { kTrayMenu = 1, kTrayStop, kTrayQuit };
+enum TrayCmd : UINT { kTrayMenu = 1, kTrayStop, kTrayTaskbar, kTrayQuit };
 bool tray_add(HWND owner);
 void tray_remove(HWND owner);
-void tray_popup(HWND owner, bool capturing);
+void tray_popup(HWND owner, bool capturing, bool on_taskbar);
 
 struct ShellFonts {
   ImFont* title = nullptr;  // 24 px bold

@@ -267,7 +267,8 @@ Replaces the M17 notes on the Home tab, clicks on the video and boxes while the 
 | Colours | `draw_kit_popup`, `kit_color` | Per team, for boxes, minimap and panels. Display only: kit matching is unchanged. Kept for the session, reset with a new window. |
 | Clear names | `Services` ClearTeams | Also drops the votes, held score and provider state, and goes back to the user's league. |
 | Reset stats | `CmdType::ResetStats`, `EventDetector::reset`, `MatchFlow::reset` | After a confirm dialog. Keeps teams, direction, half and goals. |
-| Team check | `pump_team_check`, `draw_team_check`, `team_confirm_s` (3, 0 = off) | On kits found, once more when names arrive. Waits for a wide shot with three of each team; the timer holds while the cursor is on it. The overlay takes clicks only while the cursor is on the prompt. |
+| Team check | `pump_team_check`, `draw_team_check`, `team_confirm_s` (6, 0 = off) | On kits found, once more when names arrive. Waits for a wide shot with three of each team; the timer holds while the cursor is on it. The overlay takes clicks only while the cursor is on the prompt. |
+| Taskbar button | `create_task_window`, `set_taskbar`, `pump_task_click` | A window that stays minimised and only owns the button; a restore opens the menu, Close quits. On by default, `profiles/taskbar.txt`. Forced on when both the tray icon and Alt+T failed. |
 | Checked | Test clip in a 1720x968 ffplay window, posted clicks, screenshots | Prompt, switch, colour pick, reset dialog, half switch, clear names, click mode on and off. Tests 2423 / 123, selftest 0. Not checked: the prompt with a real mouse while the menu is closed, display scale other than 100%, clear names with a provider, a broadcast. |
 
 ## Match flow (M18)

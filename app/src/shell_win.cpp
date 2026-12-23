@@ -133,10 +133,11 @@ void tray_remove(HWND owner) {
   Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-void tray_popup(HWND owner, bool capturing) {
+void tray_popup(HWND owner, bool capturing, bool on_taskbar) {
   HMENU m = CreatePopupMenu();
   AppendMenuW(m, MF_STRING, kTrayMenu, L"Menu\tAlt+T");
   if (capturing) AppendMenuW(m, MF_STRING, kTrayStop, L"Stop and pick another window");
+  AppendMenuW(m, MF_STRING | (on_taskbar ? MF_CHECKED : 0), kTrayTaskbar, L"Show on the taskbar");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, kTrayQuit, L"Quit GimmickFC");
   POINT p{};
